@@ -63,6 +63,39 @@ def test_text_rag_can_use_image_candidate_name() -> None:
     assert "Chỉ định" in answer
 
 
+def test_text_rag_retrieves_packaging_description_for_image_candidate() -> None:
+    chunks = [
+        TextChunk(
+            "Mexcold 650",
+            "Bao bì",
+            "Hộp nền trắng với mảng xanh dương.",
+            "Ảnh HOP",
+        ),
+        TextChunk(
+            "Mexcold 650",
+            "Chỉ định",
+            "Giảm đau và hạ sốt.",
+            "Tờ hướng dẫn",
+        ),
+    ]
+    index = TextFaissIndex(3)
+    index.add(
+        np.asarray([[0, 1, 0], [1, 0, 0]], dtype=np.float32),
+        chunks,
+    )
+    rag = TextRagService(FakeEmbedder(), index)
+
+    answer, medicine_name, source = rag.answer(
+        "Hộp màu xanh dương trắng thế nào?",
+        medicine_name="Mexcold 650",
+    )
+
+    assert medicine_name == "Mexcold 650"
+    assert "Bao bì" in answer
+    assert "xanh dương" in answer
+    assert source == "Ảnh HOP"
+
+
 def test_text_rag_does_not_mix_other_medicines_for_candidate_name() -> None:
     answer, medicine_name, _ = service().answer(
         "Thuốc này có hoạt chất gì?",
@@ -124,3 +157,23 @@ def test_chunks_from_csv_supports_windows_vietnamese_encoding(tmp_path) -> None:
 
     assert chunks[0].medicine_name == "Đau thuoc"
     assert chunks[0].text == "Paracetamol"
+
+
+def test_chunks_from_csv_includes_packaging_description_and_source(tmp_path) -> None:
+    source = tmp_path / "packaging.csv"
+    source.write_text(
+        "ten_thuoc,mo_ta_bao_bi,nguon\n"
+        '"Mexcold 650","Hộp nền trắng, mảng xanh dương.","Ảnh HOP: Mexcold"\n',
+        encoding="utf-8",
+    )
+
+    chunks = chunks_from_csv(source)
+
+    assert chunks == [
+        TextChunk(
+            "Mexcold 650",
+            "Bao bì",
+            "Hộp nền trắng, mảng xanh dương.",
+            "Ảnh HOP: Mexcold",
+        )
+    ]

@@ -414,6 +414,96 @@ def test_follow_up_uses_candidates_from_previous_image(monkeypatch) -> None:
     assert lookup["source"] == "previous_image_candidates"
 
 
+def test_packaging_follow_up_routes_candidates_to_text_rag(monkeypatch) -> None:
+    calls: dict[str, object] = {"rag_names": []}
+
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+        def context_for(self, medicine_names: list[str]) -> str:
+            calls["graph_names"] = medicine_names
+            return "No known medicine relationship."
+
+        def conflict_relation(self, first: str, second: str):
+            return None
+
+    class FakeTextRag:
+        def answer(self, question: str, medicine_name: str | None = None):
+            calls["rag_names"].append(medicine_name)
+            if medicine_name == "Vien_DauRang_Agi-Neurin_019":
+                return "Bao bì: hộp trắng với mảng đỏ.", "Agi-Neurin", "HOP/Agi"
+            return (
+                "Bao bì: hộp nền trắng, mảng xanh dương.",
+                "Mexcold 650",
+                "HOP/Mexcold",
+            )
+
+    class FakeDeepSeek:
+        model = "test-deepseek"
+
+        def generate_general_response(self, question, history=None):
+            calls["general_chat"] = True
+            return "Không dùng local retrieval."
+
+        def generate_from_context(
+            self,
+            question,
+            context,
+            history=None,
+            additional_instruction=None,
+        ):
+            calls["context"] = context
+            calls["instruction"] = additional_instruction
+            return "Mô tả hộp tìm thấy trong dữ liệu."
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda question: IntentDecision(None, None),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(routes, "_text_rag_service", lambda: FakeTextRag())
+    monkeypatch.setattr(deepseek_chat, "DeepSeekChatService", FakeDeepSeek)
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": "Hộp màu xanh dương trắng là thuốc nào?",
+            "medicine_candidates": json.dumps([
+                "Vien_DauRang_Agi-Neurin_019",
+                "Vien_DauRang,viemXoang,dauNhuc_Mexcold650_028",
+            ]),
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["answer"] == "Mô tả hộp tìm thấy trong dữ liệu."
+    assert calls["rag_names"] == [
+        "Vien_DauRang_Agi-Neurin_019",
+        "Vien_DauRang,viemXoang,dauNhuc_Mexcold650_028",
+    ]
+    assert "Mexcold 650" in calls["context"]
+    assert "mảng xanh dương" in calls["context"]
+    assert "color alone" in calls["instruction"]
+    assert "general_chat" not in calls
+    workflow = result["workflow_run"]
+    assert "medicine_lookup" in {
+        step["key"] for step in workflow["steps"]
+    }
+    intent_result = json.loads(
+        (
+            Path(workflow["folder_path"])
+            / "intent_routing"
+            / "results.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert intent_result["intent"] == "medicine_lookup"
+    assert intent_result["routing_source"] == "previous_image_candidates"
+    assert intent_result["fallback"] is False
+
+
 def test_follow_up_ignores_stale_candidates_when_latest_image_has_no_match(
     monkeypatch,
 ) -> None:

@@ -13,6 +13,8 @@ def test_chat_page_is_available() -> None:
     assert "Máy chủ trả lỗi" in response.text
     assert "localStorage" in response.text
     assert "restoreConversation" in response.text
+    assert "Kiểm tra quy trình" not in response.text
+    assert "Xem chi tiết kết quả" in response.text
 
 
 def test_chat_can_send_text_without_an_image() -> None:

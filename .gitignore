@@ -28,6 +28,7 @@ models/*
 !models/.gitkeep
 !models/yolo/
 !models/yolo/.gitkeep
+!models/final_model.pt
 !models/mobilenet/
 !models/mobilenet/.gitkeep
 !models/mobilenet/pill_mobilenet_embedding.pt

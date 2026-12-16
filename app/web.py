@@ -452,7 +452,7 @@ CHAT_PAGE = """<!doctype html>
     const details = document.createElement("details");
     details.className = "workflow-inspection";
     const summary = document.createElement("summary");
-    summary.textContent = "Kiểm tra quy trình xử lý";
+    summary.textContent = "Xem chi tiết kết quả";
     details.appendChild(summary);
 
     if (typeof workflow.folder_path === "string") {
@@ -638,7 +638,7 @@ CHAT_PAGE = """<!doctype html>
       && typeof detail === "object"
       && detail.workflow_run
     ) {
-      return "Chưa thể hoàn tất câu trả lời. Mở phần kiểm tra quy trình để xem các bước đã chạy.";
+      return "Chưa thể hoàn tất câu trả lời. Mở phần xem chi tiết để biết thêm.";
     }
     const detailText = Array.isArray(detail)
       ? detail.map((item) => item && item.msg ? item.msg : String(item)).join("; ")

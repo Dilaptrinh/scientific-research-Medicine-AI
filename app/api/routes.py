@@ -49,6 +49,25 @@ INTENT_LABELS = {
     "medicine_lookup": "Tra cứu thông tin thuốc",
     "general_chat": "Trò chuyện thông thường",
 }
+PACKAGING_QUESTION_TERMS = (
+    "hộp",
+    "hop",
+    "bao bì",
+    "bao bi",
+    "màu",
+    "mau",
+    "vỏ thuốc",
+    "vo thuoc",
+    "mặt trước",
+    "mat truoc",
+    "mặt sau",
+    "mat sau",
+)
+
+
+def _is_packaging_question(question: str) -> bool:
+    normalized = question.casefold()
+    return any(term in normalized for term in PACKAGING_QUESTION_TERMS)
 
 
 @router.get("/chat", include_in_schema=False)
@@ -727,6 +746,12 @@ async def medicine_chat(
         [workflow.artifact("input/request.json", "Xem nội dung đầu vào")],
     )
     intent_name = None
+    packaging_follow_up = (
+        image is None
+        and bool(parsed_medicine_candidates)
+        and _is_packaging_question(question)
+    )
+    routing_source = "semantic_router"
     if image is None:
         try:
             decision = await run_in_threadpool(classify_intent, question)
@@ -749,6 +774,9 @@ async def medicine_chat(
         selected_intent = (
             decision.name if decision.name in INTENT_LABELS else None
         )
+        if packaging_follow_up and selected_intent in (None, "general_chat"):
+            selected_intent = "medicine_lookup"
+            routing_source = "previous_image_candidates"
         intent_name = selected_intent or "general_chat"
         workflow.write_json(
             "intent_routing/results.json",
@@ -756,6 +784,7 @@ async def medicine_chat(
                 "intent": selected_intent,
                 "confidence": decision.confidence,
                 "fallback": selected_intent is None,
+                "routing_source": routing_source,
             },
         )
         workflow.add_step(
@@ -763,7 +792,11 @@ async def medicine_chat(
             "Xác định nội dung cần hỗ trợ",
             "completed" if selected_intent else "warning",
             (
-                f"Đã nhận diện yêu cầu: {INTENT_LABELS[selected_intent]}."
+                (
+                    "Đang tra cứu bao bì của các thuốc đã nhận diện trong ảnh trước."
+                    if packaging_follow_up
+                    else f"Đã nhận diện yêu cầu: {INTENT_LABELS[selected_intent]}."
+                )
                 if selected_intent
                 else "Chưa đủ chắc chắn để tra cứu thuốc; xử lý như trò chuyện thông thường."
             ),
@@ -1362,6 +1395,14 @@ async def medicine_chat(
                 " When a message has no medicine name but conversation medicine "
                 "candidates are supplied, interpret it as a follow-up about those "
                 "candidates; do not ask the user to repeat their names."
+            )
+        if packaging_follow_up:
+            additional_instruction += (
+                " For questions about package appearance or color, use only the "
+                "supplied local packaging descriptions. Do not identify a medicine "
+                "from color alone. If no description is available, say the package "
+                "cannot be verified from the current data and ask for a clear photo "
+                "of its printed name or active ingredient."
             )
         answer = service.generate_from_context(
             question,

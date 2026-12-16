@@ -13,56 +13,31 @@ Backend skeleton cho nghiên cứu nhận diện nhiều loại thuốc trong m�
 ## 1. Yêu cầu môi trường
 
 - Windows, Python 3.10 trở lên
-- Git
+- Git và Git LFS
 - Có thể dùng PowerShell hoặc terminal tích hợp trong VS Code
 
-Kiểm tra Python:
+## 2. Cài đặt và chạy nhanh (Windows)
 
 ```powershell
 py -3 --version
-```
-
-Nếu lệnh trên không chạy, cài Python từ python.org và chọn **Add Python to PATH**
-trong quá trình cài đặt.
-
-## 2. Cài đặt lần đầu
-
-Mở PowerShell tại thư mục repository:
-
-```powershell
-cd D:\My_File\code\NCKH
+git lfs install
+git clone https://github.com/Dilaptrinh/scientific-research-Medicine-AI.git
+cd scientific-research-Medicine-AI
+git lfs pull
 py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[ml,retrieval,text-rag,routing]"
+Copy-Item .env.example .env
 ```
 
-Nếu PowerShell chặn activate script, chỉ cần chạy Python trực tiếp trong
-virtual environment:
+Điền `DEEPSEEK_API_KEY` vào `.env`, sau đó tạo Image RAG index một lần và chạy:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe scripts\build_pill_index.py
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-Mỗi thành viên cần tự tạo `.venv` trên máy của mình. Không commit thư mục này
-vào Git; `.gitignore` đã bỏ qua nó. Khi làm việc, kiểm tra interpreter đang dùng:
-
-Repository dùng Git LFS cho model YOLO và ảnh dataset Image RAG. Sau khi clone,
-cài Git LFS và chạy `git lfs pull` để tải đầy đủ các artifact.
-
-```powershell
-python -c "import sys; print(sys.executable)"
-```
-
-Kết quả phải trỏ tới `D:\My_File\code\NCKH\.venv\Scripts\python.exe` (hoặc
-đường dẫn project tương ứng trên máy thành viên).
-
-Dependency dùng chung được khai báo trong `pyproject.toml`:
-
-```powershell
-pip install -e ".[dev]"       # test và phát triển API
-pip install -e ".[ml,dev]"    # thêm YOLO/OpenCV/PyTorch
-```
+Mở <http://127.0.0.1:8000/>. Các model runtime đã có trong repo; chỉ cần tự cấp
+DeepSeek API key. Không commit file `.env`.
 
 ## 3. Chạy và kiểm tra skeleton
 
@@ -94,28 +69,18 @@ Kết quả:
 
 Endpoint dự đoán hiện chỉ tích hợp YOLO detection/crop và cần có YOLO weights.
 
-## 3.1. Đưa model YOLO hiện có vào project
+## 3.1. Model runtime
 
 Code adapter YOLO nằm tại
-[`app/services/detection.py`](./app/services/detection.py). Model weights không
-được commit vào Git. Hãy tạo thư mục `models/yolo/` và copy file:
-
-```text
-D:\My_File\code\python\New folder\Model\Mo_Hinh_YOLO\best.pt
-```
-
-vào:
-
-```text
-models/yolo/best.pt
-```
-
-Cài thêm dependency cho YOLO:
+[`app/services/detection.py`](./app/services/detection.py). Các model runtime
+được lưu cùng repository (checkpoint lớn dùng Git LFS), nên không cần chép tay:
 
 ```powershell
-pip install -e ".[ml,dev]"
-pip install -e ".[retrieval]" # thêm FAISS để tìm kiếm vector
+git lfs pull
 ```
+
+YOLO: `models/yolo/best.pt`; classifier ConvNeXt: `models/final_model.pt`;
+Image RAG MobileNet: `models/mobilenet/pill_mobilenet_embedding.pt`.
 
 Adapter nhận ảnh OpenCV dạng `numpy.ndarray`, chạy YOLO, lưu các crop vào
 `data/processed/` và trả mỗi detection theo format:
@@ -230,7 +195,7 @@ data/
   pill_queries/        # Ảnh viên dùng để truy vấn
   pill_index/          # FAISS index và metadata
 
-models/                # Weights/index; không commit file lớn
+models/                # Runtime weights (Git LFS cho file lớn)
 tests/                 # Unit/API tests
 pyproject.toml         # Dependency và cấu hình test
 ```
@@ -495,8 +460,9 @@ Tạo index Text RAG local một lần (lần đầu model embedding có thể c
 .\.venv\Scripts\python.exe scripts\build_text_index.py
 ```
 
-Lệnh này đọc `docs/rag-text/thuoc_48.csv` (hỗ trợ UTF-8 và Windows-1258),
-tạo embedding TF-IDF hoàn toàn offline và tạo:
+Lệnh này đọc `docs/rag-text/thuoc_48.csv` (thông tin thuốc) và
+`docs/rag-text/bao_bi_hop.csv` (mô tả hộp quan sát từ ảnh tham chiếu; hỗ trợ
+UTF-8 và Windows-1258), tạo embedding TF-IDF hoàn toàn offline và tạo:
 
 ```text
 data/text_index/text.index
@@ -539,14 +505,17 @@ Khi có ảnh, endpoint chạy pipeline đầy đủ:
      → Text RAG cho các ứng viên → DeepSeek Flash trả lời theo lịch sử hội thoại
 ```
 
-Mỗi lượt chat trả thêm thông tin `workflow_run` và có mục **Kiểm tra quy trình
-xử lý** bên dưới câu trả lời. Các tệp được nhóm theo lượt trong
+Mỗi lượt chat trả thêm thông tin `workflow_run` và có mục **Xem chi tiết kết quả**
+bên dưới câu trả lời. Các tệp được nhóm theo lượt trong
 `data/processed/workflow_runs/<conversation_id>/<run_id>/`. Thư mục `input/`
 lưu câu hỏi, lịch sử gần nhất và ảnh gốc nếu có. Với ảnh, thư mục còn có ảnh
 YOLO đánh dấu vùng phát hiện, từng crop, kết quả phân loại, OCR hoặc danh sách
 ảnh thuốc gần giống, cùng các bước tra cứu và câu trả lời. Có thể mở ảnh/JSON
 trực tiếp từ giao diện. Với câu hỏi chữ, workflow cũng lưu route được chọn,
-độ tin cậy và các bước tra cứu đã chạy.
+độ tin cậy và các bước tra cứu đã chạy. Text RAG còn có mô tả bao bì mẫu trong
+`docs/rag-text/bao_bi_hop.csv`; câu hỏi về màu/diện mạo hộp sau khi gửi ảnh trước
+được tra cứu trong các ứng viên của cuộc trò chuyện. Nếu thiếu mô tả ảnh tham
+chiếu, hệ thống không được xác nhận thuốc chỉ dựa vào màu hộp.
 Các ứng viên thuốc từ ảnh gần nhất được giữ làm ngữ cảnh cho câu hỏi tiếp theo;
 ứng viên vẫn được xem là chưa xác nhận và không được hiểu là thuốc người dùng
 đang uống. Nếu khôi phục một cuộc trò chuyện cũ không còn danh sách ứng viên ở
@@ -580,7 +549,9 @@ URL ảnh trực tiếp.
   Chào hỏi được trả lời trực tiếp; chat thông thường không gọi RAG; yêu cầu
   liệt kê thuốc chỉ tìm trong mục "Chỉ định"; câu hỏi về thuốc truy vấn Text RAG
   và Graph RAG khi xác định được thuốc. Nếu không đủ tin cậy để chọn route, câu
-  được xử lý như chat thông thường. `image_status=not_run`.
+  được xử lý như chat thông thường, trừ câu hỏi về bao bì/màu sắc có ứng viên
+  thuốc từ ảnh trước thì tiếp tục tra cứu Text RAG trong các ứng viên đó.
+  `image_status=not_run`.
 - **Gửi ảnh:** ảnh được giữ trong tin nhắn đã gửi, còn phần đính kèm trên thanh
   nhập sẽ tự xóa sau khi đưa ảnh vào yêu cầu.
 - **Có ảnh và OCR đọc được tên trên hộp/vỉ:** trả loại vật thể, confidence,
@@ -619,17 +590,9 @@ checkpoint trong thư mục tải về bằng cách đặt `TYPE_MODEL_PATH` t�
 ConvNeXt vẫn mặc định vì kết quả Swin-T chưa được so sánh trên cùng một tập
 test với model đang dùng.
 
-Nếu checkpoint ConvNeXt mặc định chưa có, tải từ branch `feature/train-cnn-nhut`:
-
-```powershell
-New-Item -ItemType Directory -Force models | Out-Null
-Invoke-WebRequest `
-  -Uri "https://media.githubusercontent.com/media/Dilaptrinh/scientific-research-Medicine-AI/1e1875d5c7b94737b7e3ee56b6ac7be655e8ced7/models/final_model.pt" `
-  -OutFile "models\final_model.pt"
-```
-
-File này bị Git ignore vì kích thước khoảng 111 MB. MobileNet
-`models/mobilenet/pill_mobilenet_embedding.pt` vẫn được dùng riêng cho Image RAG.
+Checkpoint ConvNeXt `models/final_model.pt` được cung cấp qua Git LFS.
+MobileNet `models/mobilenet/pill_mobilenet_embedding.pt` vẫn dùng riêng cho
+Image RAG.
 
 #### Chạy thử từng công đoạn bằng terminal
 

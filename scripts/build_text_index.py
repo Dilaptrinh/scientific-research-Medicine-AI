@@ -9,12 +9,17 @@ from app.services.text_rag import TextEmbeddingModel, TextFaissIndex, chunks_fro
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build a local FAISS Text RAG index.")
     parser.add_argument("--source", type=Path, default=Path("docs/rag-text/thuoc_48.csv"))
+    parser.add_argument(
+        "--packaging-source",
+        type=Path,
+        default=Path("docs/rag-text/bao_bi_hop.csv"),
+    )
     parser.add_argument("--output", type=Path, default=Path("data/text_index"))
     args = parser.parse_args()
 
-    chunks = chunks_from_csv(args.source)
+    chunks = chunks_from_csv(args.source) + chunks_from_csv(args.packaging_source)
     if not chunks:
-        raise ValueError(f"No text chunks found in {args.source}")
+        raise ValueError("No text chunks found in the configured CSV sources.")
     embedder = TextEmbeddingModel()
     embeddings = np.asarray(
         embedder.fit(

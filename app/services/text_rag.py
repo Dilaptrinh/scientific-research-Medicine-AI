@@ -291,7 +291,7 @@ def chunks_from_csv(path: Path) -> list[TextChunk]:
         ("hoat_chat", "Hoạt chất"), ("dang_bao_che", "Dạng bào chế"),
         ("chi_dinh", "Chỉ định"), ("lieu_dung", "Liều dùng"),
         ("chong_chi_dinh", "Chống chỉ định"), ("tac_dung_phu", "Tác dụng phụ"),
-        ("luu_y", "Lưu ý"),
+        ("luu_y", "Lưu ý"), ("mo_ta_bao_bi", "Bao bì"),
     )
     return [
         TextChunk(row["ten_thuoc"].strip(), label, (row.get(key) or "").strip(), row.get("nguon", ""))
