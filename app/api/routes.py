@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
@@ -63,11 +64,110 @@ PACKAGING_QUESTION_TERMS = (
     "mặt sau",
     "mat sau",
 )
+MEDICINE_REFERENCE_TERMS = (
+    "thuoc nay",
+    "thuoc do",
+    "vien nay",
+    "vien thuoc nay",
+    "loai nay",
+    "loai thuoc nay",
+    "thuoc trong anh",
+    "thuoc vua nhan dien",
+)
+MEDICINE_SAFETY_TERMS = (
+    "tuong tac",
+    "xung dot",
+    "uong cung",
+    "dung chung",
+    "han che uong",
+    "khong hop",
+    "khong nen uong",
+    "khong uong",
+    "khong dung",
+    "chong chi dinh",
+    "tac dung phu",
+    "di ung",
+)
 
 
 def _is_packaging_question(question: str) -> bool:
     normalized = question.casefold()
     return any(term in normalized for term in PACKAGING_QUESTION_TERMS)
+
+
+def _normalize_follow_up_text(value: str) -> str:
+    normalized = unicodedata.normalize(
+        "NFKD",
+        value.casefold().replace("đ", "d"),
+    )
+    normalized = "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    )
+    return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _is_medicine_candidate_follow_up(
+    question: str,
+    history: list[dict[str, Any]],
+) -> bool:
+    normalized_question = f" {_normalize_follow_up_text(question)} "
+    if any(
+        f" {term} " in normalized_question
+        for term in (*MEDICINE_REFERENCE_TERMS, *MEDICINE_SAFETY_TERMS)
+    ):
+        return True
+
+    question_words = normalized_question.split()
+    if (
+        len(question_words) > 8
+        or not question_words
+        or question_words[0] not in {"co", "khong", "da", "chua", "roi", "vang"}
+    ):
+        return False
+
+    last_assistant_message = next(
+        (
+            message
+            for message in reversed(history)
+            if message.get("role") == "model"
+        ),
+        None,
+    )
+    if last_assistant_message is None:
+        return False
+    parts = last_assistant_message.get("parts")
+    if not isinstance(parts, list):
+        return False
+    assistant_text = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    normalized_assistant_text = _normalize_follow_up_text(assistant_text)
+    return (
+        "?" in assistant_text
+        and any(
+            term in normalized_assistant_text
+            for term in ("thuoc", "tieu chay", "sot", "phan", "dau bung")
+        )
+    )
+
+
+def _medicine_name_hint(question: str) -> str | None:
+    match = re.search(
+        r"(?:thuốc tên|thuốc có tên(?: là)?|tên là|gọi là)\s+([\w-]+)",
+        question.casefold(),
+    )
+    return match.group(1) if match else None
+
+
+def _is_medicine_name_recall_question(question: str) -> bool:
+    normalized = question.casefold()
+    explicit_list_terms = ("liệt kê", "danh sách", "các loại", "những thuốc nào")
+    return (
+        _medicine_name_hint(question) is not None
+        and not any(term in normalized for term in explicit_list_terms)
+    )
 
 
 @router.get("/chat", include_in_schema=False)
@@ -751,6 +851,11 @@ async def medicine_chat(
         and bool(parsed_medicine_candidates)
         and _is_packaging_question(question)
     )
+    candidate_follow_up = (
+        image is None
+        and bool(parsed_medicine_candidates)
+        and _is_medicine_candidate_follow_up(question, parsed_history)
+    )
     routing_source = "semantic_router"
     if image is None:
         try:
@@ -774,7 +879,16 @@ async def medicine_chat(
         selected_intent = (
             decision.name if decision.name in INTENT_LABELS else None
         )
-        if packaging_follow_up and selected_intent in (None, "general_chat"):
+        if (
+            selected_intent == "medicine_list"
+            and _is_medicine_name_recall_question(question)
+        ):
+            selected_intent = "medicine_lookup"
+            routing_source = "medicine_name_recall"
+        elif (
+            (packaging_follow_up or candidate_follow_up)
+            and selected_intent in (None, "general_chat", "medicine_list")
+        ):
             selected_intent = "medicine_lookup"
             routing_source = "previous_image_candidates"
         intent_name = selected_intent or "general_chat"
@@ -795,7 +909,14 @@ async def medicine_chat(
                 (
                     "Đang tra cứu bao bì của các thuốc đã nhận diện trong ảnh trước."
                     if packaging_follow_up
-                    else f"Đã nhận diện yêu cầu: {INTENT_LABELS[selected_intent]}."
+                    else (
+                        "Đang tiếp tục tra cứu thuốc đã nhận diện từ ảnh trước."
+                        if routing_source == "previous_image_candidates"
+                        else (
+                            "Đã nhận diện yêu cầu: "
+                            f"{INTENT_LABELS[selected_intent]}."
+                        )
+                    )
                 )
                 if selected_intent
                 else "Chưa đủ chắc chắn để tra cứu thuốc; xử lý như trò chuyện thông thường."
@@ -1079,8 +1200,9 @@ async def medicine_chat(
                             image_match_found = True
                         if len(eligible_candidates) < len(image_candidates):
                             graph_warnings.append(
-                                f"Đối tượng {index}: ứng viên dưới ngưỡng tương đồng "
-                                "được loại khỏi câu trả lời và chỉ lưu để bạn xem lại."
+                                f"Đối tượng {index}: một số ứng viên phụ dưới ngưỡng "
+                                "tương đồng bị loại; ứng viên đạt ngưỡng vẫn được giữ "
+                                "để đối chiếu."
                             )
                     else:
                         if candidates:
@@ -1192,23 +1314,46 @@ async def medicine_chat(
                     medicine_names = parsed_medicine_candidates
                     conversation_candidates_used = True
             if not medicine_names:
-                answer = (
-                    "Mình chưa nhận ra tên thuốc cụ thể trong câu hỏi nên chưa thể "
-                    "tra cứu chính xác. Bạn muốn hỏi về thuốc nào? Hãy gửi tên thuốc "
-                    "hoặc ảnh hộp, vỉ để mình kiểm tra đúng loại nhé."
+                name_hint = _medicine_name_hint(question)
+                name_suggestions = (
+                    _text_rag_service().find_medicines_by_name_fragment(name_hint)
+                    if name_hint
+                    else []
                 )
+                if name_suggestions:
+                    answer = (
+                        f"Mình chưa xác định được thuốc chỉ từ phần tên "
+                        f"“{name_hint}”. Một số tên gần giống trong dữ liệu là: "
+                        f"{', '.join(name_suggestions)}. Bạn nhận ra tên nào không? "
+                        "Nếu chưa chắc, hãy gửi ảnh hộp hoặc vỉ thuốc."
+                    )
+                else:
+                    answer = (
+                        "Mình chưa nhận ra tên thuốc cụ thể trong câu hỏi nên chưa "
+                        "thể tra cứu chính xác. Bạn muốn hỏi về thuốc nào? Hãy gửi "
+                        "tên thuốc hoặc ảnh hộp, vỉ để mình kiểm tra đúng loại nhé."
+                    )
                 workflow.write_json(
                     "medicine_lookup/results.json",
                     {
                         "matched_medicines": [],
-                        "source": "not_found",
+                        "candidate_medicines": name_suggestions,
+                        "source": (
+                            "partial_name_hint"
+                            if name_suggestions
+                            else "not_found"
+                        ),
                     },
                 )
                 workflow.add_step(
                     "medicine_lookup",
                     "Tìm tên thuốc trong câu hỏi",
                     "warning",
-                    "Chưa tìm thấy tên thuốc cụ thể; chưa tra cứu thuốc để tránh nhầm kết quả.",
+                    (
+                        "Có nhiều tên thuốc gần giống; cần người dùng xác nhận."
+                        if name_suggestions
+                        else "Chưa tìm thấy tên thuốc cụ thể; chưa tra cứu thuốc để tránh nhầm kết quả."
+                    ),
                     [workflow.artifact(
                         "medicine_lookup/results.json",
                         "Xem kết quả nhận diện tên thuốc",
@@ -1294,9 +1439,9 @@ async def medicine_chat(
             workflow.write_json("text_search/results.json", text_rag_outputs)
             workflow.add_step(
                 "text_search",
-                "Tra cứu thông tin thuốc",
+                "Text RAG — tra cứu thông tin thuốc",
                 "completed",
-                f"Đã thu được {len(text_rag_outputs)} kết quả tra cứu.",
+                f"Đã truy vấn {len(text_rag_outputs)} thuốc trong kho Text RAG.",
                 [workflow.artifact(
                     "text_search/results.json",
                     "Xem nội dung và nguồn tra cứu",
@@ -1309,25 +1454,74 @@ async def medicine_chat(
             "candidate_combinations": candidate_combinations,
         }
         workflow.write_json("medicine_relations/results.json", relation_results)
+        relation_status = (
+            "warning"
+            if graph_warnings or len(medicine_names) < 2
+            else "completed"
+        )
+        if len(medicine_names) < 2:
+            relation_summary = "Chưa đủ 2 thuốc để kiểm tra xung đột."
+            if graph_warnings:
+                relation_summary += " Có lưu ý cần xem lại."
+        elif graph_warnings:
+            relation_summary = "Có lưu ý cần xem lại."
+        else:
+            relation_summary = (
+                f"Đã tra cứu quan hệ cho {len(medicine_names)} thuốc."
+            )
         workflow.add_step(
             "medicine_relations",
-            "Kiểm tra mối liên quan giữa các thuốc",
-            "warning" if graph_warnings else "completed",
-            (
-                "Có lưu ý cần xem lại."
-                if graph_warnings
-                else f"Đã kiểm tra {len(medicine_names)} thuốc."
-            ),
+            "Graph RAG — kiểm tra quan hệ/xung đột thuốc",
+            relation_status,
+            relation_summary,
             [workflow.artifact(
                 "medicine_relations/results.json",
                 "Xem chi tiết kết quả",
             )],
         )
 
+        eligible_image_candidates = []
+        for prediction in assistant_predictions:
+            threshold = prediction.get("threshold")
+            raw_candidates = prediction.get("top_k")
+            if not isinstance(threshold, (int, float)):
+                continue
+            if not isinstance(raw_candidates, list):
+                continue
+
+            matched_candidates = []
+            for candidate in raw_candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                name = candidate.get("medicine_name")
+                similarity = candidate.get("similarity")
+                if not isinstance(name, str) or not isinstance(
+                    similarity, (int, float)
+                ):
+                    continue
+                if similarity < threshold:
+                    continue
+                matched_candidates.append({
+                    "medicine_name": assistant_display_names.get(name, name),
+                    "similarity": similarity,
+                    "threshold": threshold,
+                })
+            if matched_candidates:
+                eligible_image_candidates.append({
+                    "object": prediction.get("object"),
+                    "candidates": matched_candidates,
+                })
+
         context_parts = [
             "Text RAG results:\n" + "\n\n".join(text_sections),
             graph_context,
         ]
+        if eligible_image_candidates:
+            context_parts.insert(
+                0,
+                "Image matches above threshold (unconfirmed candidates):\n"
+                + json.dumps(eligible_image_candidates, ensure_ascii=False),
+            )
         if predictions:
             context_parts.insert(
                 0,
@@ -1390,6 +1584,13 @@ async def medicine_chat(
             "the user takes a candidate medicine. When local medicine lookup provides "
             "a display name, use that name instead of any internal dataset label."
         )
+        if eligible_image_candidates:
+            additional_instruction += (
+                " When the context lists image matches above threshold, explicitly "
+                "name them as possible but unconfirmed identifications. Do not say "
+                "that all candidates are below threshold; warnings about excluded "
+                "candidates apply only to the alternatives that did not meet it."
+            )
         if conversation_candidates_used:
             additional_instruction += (
                 " When a message has no medicine name but conversation medicine "
@@ -1404,11 +1605,26 @@ async def medicine_chat(
                 "cannot be verified from the current data and ask for a clear photo "
                 "of its printed name or active ingredient."
             )
+
+        def save_llm_request(payload: dict[str, Any]) -> None:
+            workflow.write_json("assistant/llm_request.json", payload)
+
         answer = service.generate_from_context(
             question,
             context,
             parsed_history,
             additional_instruction=additional_instruction,
+            on_request=save_llm_request,
+        )
+        workflow.add_step(
+            "llm_request",
+            "Nội dung gửi cho LLM",
+            "completed",
+            f"Đã lưu request gửi tới {service.model}.",
+            [workflow.artifact(
+                "assistant/llm_request.json",
+                "Xem nội dung gửi cho LLM",
+            )],
         )
         workflow.write_json(
             "assistant/answer.json",

@@ -15,6 +15,7 @@ def test_chat_page_is_available() -> None:
     assert "restoreConversation" in response.text
     assert "Kiểm tra quy trình" not in response.text
     assert "Xem chi tiết kết quả" in response.text
+    assert "renderWorkflowInspection" in response.text
 
 
 def test_chat_can_send_text_without_an_image() -> None:

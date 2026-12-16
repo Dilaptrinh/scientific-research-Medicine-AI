@@ -505,14 +505,14 @@ Khi có ảnh, endpoint chạy pipeline đầy đủ:
      → Text RAG cho các ứng viên → DeepSeek Flash trả lời theo lịch sử hội thoại
 ```
 
-Mỗi lượt chat trả thêm thông tin `workflow_run` và có mục **Xem chi tiết kết quả**
-bên dưới câu trả lời. Các tệp được nhóm theo lượt trong
+Mỗi lượt chat trả `workflow_run` qua API và có nút **Xem chi tiết kết quả** bên
+dưới câu trả lời. Tệp được lưu trong
 `data/processed/workflow_runs/<conversation_id>/<run_id>/`. Thư mục `input/`
-lưu câu hỏi, lịch sử gần nhất và ảnh gốc nếu có. Với ảnh, thư mục còn có ảnh
-YOLO đánh dấu vùng phát hiện, từng crop, kết quả phân loại, OCR hoặc danh sách
-ảnh thuốc gần giống, cùng các bước tra cứu và câu trả lời. Có thể mở ảnh/JSON
-trực tiếp từ giao diện. Với câu hỏi chữ, workflow cũng lưu route được chọn,
-độ tin cậy và các bước tra cứu đã chạy. Text RAG còn có mô tả bao bì mẫu trong
+lưu câu hỏi, lịch sử gần nhất và ảnh gốc nếu có. Với ảnh, thư mục còn có ảnh YOLO
+đánh dấu vùng phát hiện, từng crop, kết quả phân loại, OCR hoặc danh sách ảnh
+thuốc gần giống, cùng các bước tra cứu và câu trả lời. Với câu hỏi chữ, workflow
+lưu route được chọn, độ tin cậy và các bước tra cứu đã chạy. Text RAG còn có
+mô tả bao bì mẫu trong
 `docs/rag-text/bao_bi_hop.csv`; câu hỏi về màu/diện mạo hộp sau khi gửi ảnh trước
 được tra cứu trong các ứng viên của cuộc trò chuyện. Nếu thiếu mô tả ảnh tham
 chiếu, hệ thống không được xác nhận thuốc chỉ dựa vào màu hộp.

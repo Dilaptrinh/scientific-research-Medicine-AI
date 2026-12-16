@@ -91,6 +91,21 @@ def _question_terms(value: str) -> set[str]:
     }
 
 
+_SAFETY_QUERY_TERMS = (
+    "tuong tac",
+    "xung dot",
+    "uong cung",
+    "dung chung",
+    "khong hop",
+    "khong uong",
+    "khong dung",
+    "chong chi dinh",
+    "di ung",
+    "tac dung phu",
+)
+_SAFETY_SECTIONS = {"Chống chỉ định", "Lưu ý", "Tác dụng phụ"}
+
+
 class TextEmbeddingModel:
     """Offline TF-IDF embedding; no model download or network access."""
 
@@ -219,6 +234,17 @@ class TextRagService:
             ]
         if not matches:
             return "Không tìm thấy tài liệu phù hợp.", medicine_name or "", ""
+        normalized_question = _normalize_medicine_name(question)
+        if medicine_name and any(
+            term in normalized_question for term in _SAFETY_QUERY_TERMS
+        ):
+            safety_matches = [
+                (chunk, score)
+                for chunk, score in matches
+                if chunk.section in _SAFETY_SECTIONS
+            ]
+            if safety_matches:
+                matches = safety_matches
         query_terms = _question_terms(question)
         meaningful_terms = query_terms - {
             "có", "của", "cho", "để", "dùng", "gì", "là", "nào",
@@ -275,6 +301,25 @@ class TextRagService:
             indication_terms = set(_normalize_medicine_name(chunk.text).split())
             if terms <= indication_terms:
                 matches.append(chunk)
+                seen_medicines.add(medicine_key)
+        return matches
+
+    def find_medicines_by_name_fragment(self, fragment: str) -> list[str]:
+        normalized_fragment = _normalize_medicine_name(fragment)
+        if len(normalized_fragment) < 3:
+            return []
+
+        matches = []
+        seen_medicines = set()
+        for chunk in self._index._chunks:
+            medicine_key = _normalize_medicine_name(chunk.medicine_name)
+            if medicine_key in seen_medicines:
+                continue
+            if any(
+                token.startswith(normalized_fragment)
+                for token in medicine_key.split()
+            ):
+                matches.append(chunk.medicine_name)
                 seen_medicines.add(medicine_key)
         return matches
 

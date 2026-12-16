@@ -202,11 +202,14 @@ def test_medicine_chat_uses_history_for_text_only_retrieval(monkeypatch) -> None
             context,
             history=None,
             additional_instruction=None,
+            on_request=None,
         ):
             calls["question"] = question
             calls["context"] = context
             calls["history"] = history
             calls["instruction"] = additional_instruction
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Mình sẽ kiểm tra thông tin hai thuốc."
 
     monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
@@ -228,18 +231,149 @@ def test_medicine_chat_uses_history_for_text_only_retrieval(monkeypatch) -> None
     assert result["answer"] == "Mình sẽ kiểm tra thông tin hai thuốc."
     workflow = result["workflow_run"]
     workflow_steps = {step["key"] for step in workflow["steps"]}
-    assert {"text_search", "medicine_relations", "assistant"} <= workflow_steps
+    assert {
+        "text_search",
+        "medicine_relations",
+        "llm_request",
+        "assistant",
+    } <= workflow_steps
     run_directory = Path(workflow["folder_path"])
     assert (run_directory / "text_search" / "results.json").is_file()
     assert (run_directory / "input" / "request.json").is_file()
     assert (run_directory / "medicine_relations" / "results.json").is_file()
+    llm_request = json.loads(
+        (run_directory / "assistant" / "llm_request.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert llm_request == {"model": "test-deepseek", "messages": []}
     assert (run_directory / "assistant" / "answer.json").is_file()
+    request_step = next(
+        step for step in workflow["steps"] if step["key"] == "llm_request"
+    )
+    assert request_step["artifacts"][0]["label"] == "Xem nội dung gửi cho LLM"
     assert calls["history"] == history
     assert calls["rag_names"] == ["Cefpobiotic 200", "Kremil-S"]
     assert "Graph RAG evidence" in calls["context"]
     assert "Cefpobiotic 200" in calls["lookup_text"]
     assert "Kremil-S" in calls["lookup_text"]
     assert "Do not use technical terms" in calls["instruction"]
+
+
+@pytest.mark.parametrize(
+    ("question", "classified_intent", "history"),
+    [
+        (
+            "Thuốc này hạn chế uống với thuốc nào hay bệnh gì không nên uống?",
+            "medicine_list",
+            [
+                {
+                    "role": "model",
+                    "parts": [{"text": "Lopradium là ứng viên chưa xác nhận."}],
+                }
+            ],
+        ),
+        (
+            "Có tiêu chảy luôn",
+            "general_chat",
+            [
+                {
+                    "role": "model",
+                    "parts": [{
+                        "text": "Bạn bị tiêu chảy mấy ngày rồi, có sốt hay "
+                        "phân có máu không?"
+                    }],
+                }
+            ],
+        ),
+    ],
+)
+def test_candidate_follow_up_routes_to_medicine_lookup(
+    monkeypatch,
+    question,
+    classified_intent,
+    history,
+) -> None:
+    calls: dict[str, object] = {"rag_names": []}
+
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+        def context_for(self, medicine_names: list[str]) -> str:
+            calls["graph_names"] = medicine_names
+            return "Graph context for Lopradium."
+
+        def conflict_relation(self, first: str, second: str):
+            return None
+
+    class FakeTextRag:
+        def answer(self, question: str, medicine_name: str | None = None):
+            calls["rag_names"].append(medicine_name)
+            return "Lopradium safety information.", "Lopradium", "guide.csv"
+
+        def find_medicines_by_indication(self, question: str):
+            raise AssertionError("Candidate follow-ups must not use medicine-list search.")
+
+    class FakeDeepSeek:
+        model = "test-deepseek"
+
+        def generate_from_context(
+            self,
+            question,
+            context,
+            history=None,
+            additional_instruction=None,
+            on_request=None,
+        ):
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
+            return "Đã tra cứu thông tin Lopradium."
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda text: IntentDecision(classified_intent, 0.8),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(routes, "_text_rag_service", lambda: FakeTextRag())
+    monkeypatch.setattr(deepseek_chat, "DeepSeekChatService", FakeDeepSeek)
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: ["Lopradium"],
+    )
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": question,
+            "history": json.dumps(history),
+            "medicine_candidates": json.dumps(["Lopradium"]),
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    run_directory = Path(result["workflow_run"]["folder_path"])
+    intent = json.loads(
+        (run_directory / "intent_routing" / "results.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert intent["intent"] == "medicine_lookup"
+    assert intent["routing_source"] == "previous_image_candidates"
+    intent_step = next(
+        step
+        for step in result["workflow_run"]["steps"]
+        if step["key"] == "intent_routing"
+    )
+    assert intent_step["summary"] == (
+        "Đang tiếp tục tra cứu thuốc đã nhận diện từ ảnh trước."
+    )
+    assert calls["rag_names"] == ["Lopradium"]
+    assert (run_directory / "text_search" / "results.json").is_file()
+    assert not (run_directory / "indication_search").exists()
 
 
 def test_medicine_chat_rejects_malformed_history() -> None:
@@ -340,6 +474,50 @@ def test_medicine_list_request_searches_only_local_indications(monkeypatch) -> N
     ]
 
 
+def test_partial_medicine_name_follow_up_overrides_list_route(monkeypatch) -> None:
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+    class FakeTextRag:
+        def find_medicines_by_name_fragment(self, fragment: str) -> list[str]:
+            assert fragment == "agi"
+            return ["Agi-Neurin", "Agimepzol 20"]
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda question: IntentDecision("medicine_list", 0.83),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: [],
+    )
+    monkeypatch.setattr(routes, "_text_rag_service", FakeTextRag)
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={"question": "thuốc tên agi hay gì đó trị quên rồi"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert "Agi-Neurin" in result["answer"]
+    assert "Agimepzol 20" in result["answer"]
+    assert "Bạn nhận ra tên nào không?" in result["answer"]
+    intent = json.loads(
+        (
+            Path(result["workflow_run"]["folder_path"])
+            / "intent_routing"
+            / "results.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert intent["intent"] == "medicine_lookup"
+    assert intent["routing_source"] == "medicine_name_recall"
+
+
 def test_follow_up_uses_candidates_from_previous_image(monkeypatch) -> None:
     calls: dict[str, object] = {"rag_names": []}
 
@@ -368,9 +546,12 @@ def test_follow_up_uses_candidates_from_previous_image(monkeypatch) -> None:
             context,
             history=None,
             additional_instruction=None,
+            on_request=None,
         ):
             calls["context"] = context
             calls["instruction"] = additional_instruction
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Mexcold 650 có thông tin giảm đau răng trong dữ liệu."
 
     monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
@@ -400,6 +581,13 @@ def test_follow_up_uses_candidates_from_previous_image(monkeypatch) -> None:
     assert response.status_code == 200
     result = response.json()
     assert result["answer"].startswith("Mexcold 650")
+    text_rag_step = next(
+        step
+        for step in result["workflow_run"]["steps"]
+        if step["key"] == "text_search"
+    )
+    assert text_rag_step["label"] == "Text RAG — tra cứu thông tin thuốc"
+    assert text_rag_step["summary"] == "Đã truy vấn 2 thuốc trong kho Text RAG."
     assert calls["rag_names"] == ["Agi-Neurin", "Mexcold 650"]
     assert calls["graph_names"] == ["Agi-Neurin", "Mexcold 650"]
     assert "unconfirmed candidates" in calls["context"]
@@ -412,6 +600,36 @@ def test_follow_up_uses_candidates_from_previous_image(monkeypatch) -> None:
         ).read_text(encoding="utf-8")
     )
     assert lookup["source"] == "previous_image_candidates"
+
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: ["Lopradium"],
+    )
+    single_medicine_response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": "Thuốc này có xung đột với gì?",
+            "history": json.dumps([
+                {"role": "user", "parts": [{"text": "Thuốc gì?"}]},
+                {
+                    "role": "model",
+                    "parts": [{"text": "Lopradium là ứng viên từ ảnh."}],
+                },
+            ]),
+            "medicine_candidates": json.dumps(["Viên 1"]),
+        },
+    )
+
+    assert single_medicine_response.status_code == 200
+    relation_step = next(
+        step
+        for step in single_medicine_response.json()["workflow_run"]["steps"]
+        if step["key"] == "medicine_relations"
+    )
+    assert relation_step["label"] == "Graph RAG — kiểm tra quan hệ/xung đột thuốc"
+    assert relation_step["status"] == "warning"
+    assert relation_step["summary"] == "Chưa đủ 2 thuốc để kiểm tra xung đột."
 
 
 def test_packaging_follow_up_routes_candidates_to_text_rag(monkeypatch) -> None:
@@ -452,9 +670,12 @@ def test_packaging_follow_up_routes_candidates_to_text_rag(monkeypatch) -> None:
             context,
             history=None,
             additional_instruction=None,
+            on_request=None,
         ):
             calls["context"] = context
             calls["instruction"] = additional_instruction
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Mô tả hộp tìm thấy trong dữ liệu."
 
     monkeypatch.setattr(
@@ -603,8 +824,11 @@ def test_medicine_chat_runs_image_pipeline_and_keeps_conflicting_matches(
             context,
             history=None,
             additional_instruction=None,
+            on_request=None,
         ):
             calls["context"] = context
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Đã tra cứu thông tin thuốc."
 
     class FakeMedicinePipeline:
@@ -725,9 +949,16 @@ def test_medicine_chat_does_not_use_below_threshold_candidate_as_identification(
         model = "test-deepseek"
 
         def generate_from_context(
-            self, question, context, history=None, additional_instruction=None
+            self,
+            question,
+            context,
+            history=None,
+            additional_instruction=None,
+            on_request=None,
         ):
             calls["context"] = context
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Ứng viên chưa chắc chắn."
 
     class FakeMedicinePipeline:
@@ -839,9 +1070,17 @@ def test_medicine_chat_excludes_low_score_candidates_from_assistant_context(
         model = "test-deepseek"
 
         def generate_from_context(
-            self, question, context, history=None, additional_instruction=None
+            self,
+            question,
+            context,
+            history=None,
+            additional_instruction=None,
+            on_request=None,
         ):
             calls["context"] = context
+            calls["instruction"] = additional_instruction
+            if on_request is not None:
+                on_request({"model": self.model, "messages": []})
             return "Agi-Neurin là ứng viên phù hợp hơn."
 
     class FakeMedicinePipeline:
@@ -931,7 +1170,15 @@ def test_medicine_chat_excludes_low_score_candidates_from_assistant_context(
     assert "Vien DauRang Mexcold650 028" not in calls["context"]
     assert "ứng viên từ ảnh chưa được xác nhận" in calls["context"]
     assert "NewArtisonicDanaph" not in calls["context"]
-    assert any("được loại khỏi câu trả lời" in warning for warning in result["graph_warnings"])
+    assert "Image matches above threshold (unconfirmed candidates):" in calls["context"]
+    assert '"medicine_name": "Agi-Neurin"' in calls["context"]
+    assert '"similarity": 0.826' in calls["context"]
+    assert '"threshold": 0.75' in calls["context"]
+    assert "Do not say that all candidates are below threshold" in calls["instruction"]
+    assert any(
+        "một số ứng viên phụ dưới ngưỡng" in warning
+        for warning in result["graph_warnings"]
+    )
 
 
 def test_workflow_artifact_endpoint_serves_inline_content(tmp_path, monkeypatch) -> None:

@@ -21,6 +21,7 @@ class FakeResponse:
 
 def test_deepseek_chat_uses_flash_without_thinking_and_maps_history(monkeypatch) -> None:
     captured: dict[str, object] = {}
+    observed_requests: list[dict[str, object]] = []
 
     def fake_urlopen(http_request, timeout):
         captured["url"] = http_request.full_url
@@ -41,10 +42,13 @@ def test_deepseek_chat_uses_flash_without_thinking_and_maps_history(monkeypatch)
             {"role": "user", "parts": [{"text": "Tôi đang dùng thuốc A."}]},
             {"role": "model", "parts": [{"text": "Bạn dùng hàm lượng nào?"}]},
         ],
+        on_request=observed_requests.append,
     )
 
     payload = captured["payload"]
     assert answer == "Đã tra cứu."
+    assert observed_requests == [payload]
+    assert "test-key" not in json.dumps(observed_requests[0])
     assert captured["url"] == "https://api.deepseek.com/chat/completions"
     assert captured["authorization"] == "Bearer test-key"
     assert payload["model"] == "deepseek-flash"

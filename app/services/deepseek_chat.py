@@ -1,7 +1,7 @@
 import http.client
 import json
 import os
-from typing import Any
+from typing import Any, Callable
 from urllib import error, request
 
 
@@ -53,6 +53,7 @@ class DeepSeekChatService:
         context: str,
         history: list[dict[str, Any]] | None = None,
         additional_instruction: str | None = None,
+        on_request: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         if not question.strip():
             raise ValueError("Question must not be empty.")
@@ -89,6 +90,7 @@ class DeepSeekChatService:
             system_text,
             history,
             user_content,
+            on_request,
         )
 
     def generate_general_response(
@@ -118,6 +120,7 @@ class DeepSeekChatService:
         system_text: str,
         history: list[dict[str, Any]] | None,
         user_content: str,
+        on_request: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         messages = [{"role": "system", "content": system_text}]
         role_mapping = {"user": "user", "model": "assistant"}
@@ -147,6 +150,8 @@ class DeepSeekChatService:
             "max_tokens": self._max_tokens,
             "stream": False,
         }
+        if on_request is not None:
+            on_request(payload)
         http_request = request.Request(
             CHAT_COMPLETIONS_URL,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

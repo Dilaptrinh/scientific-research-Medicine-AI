@@ -1,3 +1,6 @@
+import csv
+from pathlib import Path
+
 import numpy as np
 
 from app.services.text_rag import (
@@ -96,6 +99,26 @@ def test_text_rag_retrieves_packaging_description_for_image_candidate() -> None:
     assert source == "Ảnh HOP"
 
 
+def test_text_rag_safety_query_returns_safety_sections_not_packaging() -> None:
+    chunks = chunks_from_csv(Path("docs/rag-text/thuoc_48.csv"))
+    chunks += chunks_from_csv(Path("docs/rag-text/bao_bi_hop.csv"))
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    answer, medicine_name, _ = rag.answer(
+        "thuốc này không hợp hay hỗ trợ khi uống cùng thuốc nào, "
+        "hay không uống khi bị gì",
+        medicine_name="Vien TieuChay Lopradium 040",
+    )
+
+    assert medicine_name == "Lopradium"
+    assert "Chống chỉ định" in answer
+    assert "Lưu ý" in answer
+    assert "Tác dụng phụ" in answer
+    assert "Bao bì" not in answer
+
+
 def test_text_rag_does_not_mix_other_medicines_for_candidate_name() -> None:
     answer, medicine_name, _ = service().answer(
         "Thuốc này có hoạt chất gì?",
@@ -147,6 +170,73 @@ def test_find_medicines_by_indication_ignores_side_effects() -> None:
     assert [chunk.medicine_name for chunk in matches] == ["Berberin"]
 
 
+def test_name_fragment_search_returns_all_matching_brand_names() -> None:
+    chunks = [
+        TextChunk("Agi-Neurin", "Chỉ định", "Vitamin B", "Tờ hướng dẫn"),
+        TextChunk("Agimepzol 20", "Chỉ định", "Omeprazol", "Tờ hướng dẫn"),
+        TextChunk("Spas-agi 60", "Chỉ định", "Alverin", "Tờ hướng dẫn"),
+        TextChunk("Mexcold 650", "Chỉ định", "Paracetamol", "Tờ hướng dẫn"),
+    ]
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    matches = rag.find_medicines_by_name_fragment("agi")
+
+    assert matches == ["Agi-Neurin", "Agimepzol 20", "Spas-agi 60"]
+
+
+def test_catalog_indication_search_finds_medicines_for_common_conditions() -> None:
+    chunks = chunks_from_csv(Path("docs/rag-text/thuoc_48.csv"))
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    headache = rag.find_medicines_by_indication("liệt kê thuốc trị nhức")
+    toothache = rag.find_medicines_by_indication("thuốc đau răng")
+    gout = rag.find_medicines_by_indication("liệt kê các thuốc trị gút")
+    diarrhea = rag.find_medicines_by_indication("thuốc tiêu chảy")
+
+    assert {chunk.medicine_name for chunk in headache} == {
+        "Becacold-E",
+        "Hapacol Caplet 500",
+        "Glotadol 650",
+        "Mexcold 650",
+    }
+    assert {chunk.medicine_name for chunk in toothache} == {
+        "Hapacol Caplet 500",
+        "Glotadol 650",
+        "Mexcold 650",
+    }
+    assert {chunk.medicine_name for chunk in gout} == {
+        "Bivouri 80",
+        "Opedulox 40",
+    }
+    assert {chunk.medicine_name for chunk in diarrhea} == {
+        "Zinc",
+        "Berberin",
+        "Berberin Domesco",
+        "Biolac Biopharco",
+        "Loperamide Stella",
+        "Lopradium",
+    }
+
+
+def test_medicine_catalog_has_no_encoding_question_mark_placeholders() -> None:
+    source = Path("docs/rag-text/thuoc_48.csv")
+    with source.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+
+    corrupted = [
+        (row["ten_thuoc"], field)
+        for row in rows
+        for field, value in row.items()
+        if "?" in value
+    ]
+
+    assert corrupted == []
+
+
 def test_chunks_from_csv_supports_windows_vietnamese_encoding(tmp_path) -> None:
     source = tmp_path / "thuoc.csv"
     source.write_bytes(
@@ -157,6 +247,23 @@ def test_chunks_from_csv_supports_windows_vietnamese_encoding(tmp_path) -> None:
 
     assert chunks[0].medicine_name == "Đau thuoc"
     assert chunks[0].text == "Paracetamol"
+
+
+def test_indication_search_matches_windows_vietnamese_combining_marks(
+    tmp_path,
+) -> None:
+    source = tmp_path / "indications.csv"
+    source.write_bytes(
+        b"ten_thuoc,chi_dinh\nBerberin,Dieu tri tieu cha\xd2y\n"
+    )
+    chunks = chunks_from_csv(source)
+    index = TextFaissIndex(3)
+    index.add(np.asarray([[1, 0, 0]], dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    matches = rag.find_medicines_by_indication("thuốc tiêu chảy")
+
+    assert [chunk.medicine_name for chunk in matches] == ["Berberin"]
 
 
 def test_chunks_from_csv_includes_packaging_description_and_source(tmp_path) -> None:
