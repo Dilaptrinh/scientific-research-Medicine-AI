@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import re
 import unicodedata
@@ -18,11 +19,58 @@ class TextChunk:
 
 
 def _normalize_medicine_name(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value.casefold())
+    normalized = unicodedata.normalize(
+        "NFKD",
+        value.casefold().replace("\u0111", "d"),
+    )
     normalized = "".join(
         char for char in normalized if not unicodedata.combining(char)
     )
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _condition_terms(value: str) -> set[str]:
+    normalized = unicodedata.normalize(
+        "NFKD",
+        value.casefold().replace("\u0111", "d"),
+    )
+    normalized = "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    )
+    terms = set(re.findall(r"[a-z0-9]+", normalized))
+    return terms - {
+        "ac",
+        "bi",
+        "cac",
+        "cho",
+        "co",
+        "cong",
+        "dang",
+        "de",
+        "dieu",
+        "dung",
+        "gi",
+        "giup",
+        "hay",
+        "ke",
+        "khi",
+        "liet",
+        "loai",
+        "mot",
+        "nao",
+        "nen",
+        "nhung",
+        "nguoi",
+        "sach",
+        "so",
+        "ten",
+        "toi",
+        "tri",
+        "thuoc",
+        "chua",
+        "danh",
+        "uong",
+    }
 
 
 def _medicine_name_matches(chunk_name: str, query_name: str) -> bool:
@@ -30,7 +78,17 @@ def _medicine_name_matches(chunk_name: str, query_name: str) -> bool:
     query = _normalize_medicine_name(query_name)
     if not chunk or not query:
         return False
-    return chunk in query or query in chunk
+    if chunk in query or query in chunk:
+        return True
+    return chunk.replace(" ", "") in query.replace(" ", "")
+
+
+def _question_terms(value: str) -> set[str]:
+    return {
+        term
+        for term in re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE)
+        if term != "thuốc"
+    }
 
 
 class TextEmbeddingModel:
@@ -129,6 +187,8 @@ class TextFaissIndex:
 
 
 class TextRagService:
+    _ANSWER_TOP_K = 6
+
     def __init__(self, embedder: TextEmbeddingModel, index: TextFaissIndex) -> None:
         self._embedder = embedder
         self._index = index
@@ -159,6 +219,38 @@ class TextRagService:
             ]
         if not matches:
             return "Không tìm thấy tài liệu phù hợp.", medicine_name or "", ""
+        query_terms = _question_terms(question)
+        meaningful_terms = query_terms - {
+            "có", "của", "cho", "để", "dùng", "gì", "là", "nào",
+            "này", "như", "về", "với", "không",
+        }
+        lexical_matches = [
+            item
+            for item in matches
+            if meaningful_terms
+            & set(re.findall(r"[^\W_]+", item[0].text.casefold(), flags=re.UNICODE))
+        ]
+        if lexical_matches:
+            matches = lexical_matches
+        matches.sort(
+            key=lambda item: (
+                item[1]
+                + 0.2
+                * len(
+                    query_terms
+                    & set(
+                        re.findall(
+                            r"[^\W_]+",
+                            item[0].text.casefold(),
+                            flags=re.UNICODE,
+                        )
+                    )
+                ),
+                item[1],
+            ),
+            reverse=True,
+        )
+        matches = matches[: self._ANSWER_TOP_K]
         context = "\n".join(
             f"{chunk.medicine_name} - {chunk.section}: {chunk.text}"
             for chunk, _ in matches
@@ -166,20 +258,45 @@ class TextRagService:
         best = matches[0][0]
         return context, best.medicine_name, best.source
 
+    def find_medicines_by_indication(self, question: str) -> list[TextChunk]:
+        terms = _condition_terms(question)
+        if not terms:
+            return []
+
+        matches = []
+        seen_medicines = set()
+        for chunk in self._index._chunks:
+            medicine_key = _normalize_medicine_name(chunk.medicine_name)
+            if (
+                _normalize_medicine_name(chunk.section) != "chi dinh"
+                or medicine_key in seen_medicines
+            ):
+                continue
+            indication_terms = set(_normalize_medicine_name(chunk.text).split())
+            if terms <= indication_terms:
+                matches.append(chunk)
+                seen_medicines.add(medicine_key)
+        return matches
+
 
 def chunks_from_csv(path: Path) -> list[TextChunk]:
-    with path.open(encoding="utf-8-sig", newline="") as file:
-        rows = csv.DictReader(file)
-        fields = (
-            ("hoat_chat", "Hoạt chất"), ("dang_bao_che", "Dạng bào chế"),
-            ("chi_dinh", "Chỉ định"), ("lieu_dung", "Liều dùng"),
-            ("chong_chi_dinh", "Chống chỉ định"), ("tac_dung_phu", "Tác dụng phụ"),
-            ("luu_y", "Lưu ý"),
-        )
-        return [
-            TextChunk(row["ten_thuoc"].strip(), label, (row.get(key) or "").strip(), row.get("nguon", ""))
-            for row in rows
-            if (row.get("ten_thuoc") or "").strip()
-            for key, label in fields
-            if (row.get(key) or "").strip()
-        ]
+    raw = path.read_bytes()
+    try:
+        content = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        content = raw.decode("cp1258")
+
+    rows = csv.DictReader(io.StringIO(content, newline=""))
+    fields = (
+        ("hoat_chat", "Hoạt chất"), ("dang_bao_che", "Dạng bào chế"),
+        ("chi_dinh", "Chỉ định"), ("lieu_dung", "Liều dùng"),
+        ("chong_chi_dinh", "Chống chỉ định"), ("tac_dung_phu", "Tác dụng phụ"),
+        ("luu_y", "Lưu ý"),
+    )
+    return [
+        TextChunk(row["ten_thuoc"].strip(), label, (row.get(key) or "").strip(), row.get("nguon", ""))
+        for row in rows
+        if (row.get("ten_thuoc") or "").strip()
+        for key, label in fields
+        if (row.get(key) or "").strip()
+    ]

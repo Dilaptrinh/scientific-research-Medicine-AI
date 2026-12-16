@@ -5,6 +5,7 @@ from app.services.text_rag import (
     TextEmbeddingModel,
     TextFaissIndex,
     TextRagService,
+    chunks_from_csv,
 )
 
 
@@ -71,3 +72,55 @@ def test_text_rag_does_not_mix_other_medicines_for_candidate_name() -> None:
     assert medicine_name == "Coxileb 200"
     assert "Giảm đau" in answer
     assert "Becacold-E" not in answer
+
+
+def test_text_rag_matches_ocr_name_with_missing_spaces() -> None:
+    answer, medicine_name, _ = service().answer(
+        "Thuốc này dùng để điều trị bệnh gì?",
+        medicine_name="Vien TieuChay Coxileb200 039",
+    )
+
+    assert medicine_name == "Coxileb 200"
+    assert "Giảm đau" in answer
+
+
+def test_text_rag_limits_generic_question_context() -> None:
+    answer, _, _ = service().answer("thuốc ho")
+
+    assert len(answer.splitlines()) <= TextRagService._ANSWER_TOP_K
+
+
+def test_find_medicines_by_indication_ignores_side_effects() -> None:
+    chunks = [
+        TextChunk(
+            "Berberin",
+            "Chỉ định",
+            "Điều trị tiêu chảy do nhiễm khuẩn",
+            "Tờ hướng dẫn Berberin",
+        ),
+        TextChunk(
+            "Coxileb 200",
+            "Tác dụng phụ",
+            "Có thể gây đau bụng và tiêu chảy",
+            "Tờ hướng dẫn Coxileb",
+        ),
+    ]
+    index = TextFaissIndex(3)
+    index.add(np.eye(2, 3, dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    matches = rag.find_medicines_by_indication("liệt kê thuốc tiêu chảy")
+
+    assert [chunk.medicine_name for chunk in matches] == ["Berberin"]
+
+
+def test_chunks_from_csv_supports_windows_vietnamese_encoding(tmp_path) -> None:
+    source = tmp_path / "thuoc.csv"
+    source.write_bytes(
+        "ten_thuoc,hoat_chat\nĐau thuoc,Paracetamol\n".encode("cp1258")
+    )
+
+    chunks = chunks_from_csv(source)
+
+    assert chunks[0].medicine_name == "Đau thuoc"
+    assert chunks[0].text == "Paracetamol"

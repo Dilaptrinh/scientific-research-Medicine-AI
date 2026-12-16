@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -38,11 +40,36 @@ class TextRagResponse(BaseModel):
     source: str | None = None
 
 
+class WorkflowArtifactResponse(BaseModel):
+    label: str
+    url: str
+    kind: Literal["image", "json"]
+
+
+class WorkflowStepResponse(BaseModel):
+    key: str
+    label: str
+    status: Literal["completed", "warning", "error"]
+    summary: str
+    artifacts: list[WorkflowArtifactResponse] = Field(default_factory=list)
+
+
+class WorkflowRunResponse(BaseModel):
+    conversation_id: str
+    run_id: str
+    folder_path: str
+    created_at: str
+    expires_at: str
+    steps: list[WorkflowStepResponse] = Field(default_factory=list)
+
+
 class FullRagResponse(TextRagResponse):
     image_status: str
     image_similarity: float | None = None
     predictions: list[dict[str, object]] = Field(default_factory=list)
     graph_warnings: list[str] = Field(default_factory=list)
+    candidate_combinations: list[dict[str, object]] = Field(default_factory=list)
+    workflow_run: WorkflowRunResponse | None = None
 
 
 class GeminiVisionResponse(BaseModel):

@@ -8,20 +8,19 @@ def test_chat_page_is_available() -> None:
 
     assert response.status_code == 200
     assert "Thuốc AI" in response.text
-    assert '"/rag-chat"' in response.text
+    assert '"/medicine-chat"' in response.text
     assert "clearImage" in response.text
     assert "Máy chủ trả lỗi" in response.text
     assert "localStorage" in response.text
     assert "restoreConversation" in response.text
 
 
-def test_user_message_is_rendered_before_image_validation() -> None:
+def test_chat_can_send_text_without_an_image() -> None:
     page = TestClient(app).get("/").text
     ask_body = page[page.index("async function ask()"):]
 
-    assert ask_body.index('add(text, "user", null, true') < ask_body.index(
-        "if (!file && !LOCAL_MODE)"
-    )
+    assert 'fetch(API + CHAT_ENDPOINT' in ask_body
+    assert "if (!file && !LOCAL_MODE)" not in ask_body
 
 
 def test_web_page_is_served_at_root() -> None:
@@ -37,8 +36,7 @@ def test_local_chat_page_is_available() -> None:
 
     assert response.status_code == 200
     assert "Local RAG - không dùng LLM" in response.text
-    assert '"/local-rag-chat"' in response.text
-    assert "const LOCAL_MODE = true;" in response.text
+    assert 'const CHAT_ENDPOINT = "/local-rag-chat";' in response.text
 
 
 def test_local_chat_accepts_text_without_upload() -> None:

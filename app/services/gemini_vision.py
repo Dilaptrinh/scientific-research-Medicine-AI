@@ -84,6 +84,7 @@ class GeminiVisionService:
         question: str,
         context: str,
         history: list[dict[str, Any]] | None = None,
+        additional_instruction: str | None = None,
     ) -> str:
         if not question.strip():
             raise ValueError("Question must not be empty.")
@@ -101,14 +102,17 @@ class GeminiVisionService:
                 )
             }],
         })
-        return self._generate(contents, (
+        system_text = (
             "Bạn là lớp diễn đạt hội thoại cho hệ thống Medicine AI. "
             "Thông tin trong tin nhắn người dùng là kết quả từ YOLO, Image RAG "
             "và Text RAG chạy local. Hãy trả lời tự nhiên bằng tiếng Việt, chỉ "
             "dựa trên các kết quả đó, không tự nhận diện lại ảnh và không bịa "
             "thông tin ngoài ngữ cảnh. Nếu kết quả không đủ, nói rõ giới hạn "
             "và hỏi người dùng bổ sung thông tin cần thiết."
-        ))
+        )
+        if additional_instruction:
+            system_text += "\n" + additional_instruction
+        return self._generate(contents, system_text)
 
     def _generate(self, contents: list[dict[str, Any]], system_text: str) -> str:
         payload = {

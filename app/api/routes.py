@@ -1,10 +1,16 @@
 import logging
 import json
+from itertools import islice, product
+from math import prod
 import os
 from pathlib import Path
+import re
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from app import config
 from app.web import chat_page, local_chat_page
 
@@ -18,11 +24,31 @@ from app.schemas.rag import (
     TextRagResponse,
 )
 from app.schemas.prediction import PredictionResponse
+from app.services.graph_rag import GraphRagService
+from app.services.semantic_intent_router import (
+    IntentRoutingError,
+    classify_intent,
+)
+from app.services.workflow_artifacts import (
+    WorkflowRunArtifacts,
+    clear_workflow_runs,
+    previous_image_candidates,
+    resolve_workflow_artifact,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 MAX_GEMINI_IMAGE_BYTES = 10 * 1024 * 1024
+TOP_MEDICINE_COMBINATIONS = 3
+MAX_MEDICINE_COMBINATIONS_TO_SCORE = 5000
+SUPPORT_SCORE_BONUS = 0.05
+INTENT_LABELS = {
+    "greeting": "Lời chào",
+    "medicine_list": "Tra cứu thuốc theo công dụng",
+    "medicine_lookup": "Tra cứu thông tin thuốc",
+    "general_chat": "Trò chuyện thông thường",
+}
 
 
 @router.get("/chat", include_in_schema=False)
@@ -140,6 +166,150 @@ def _prediction_payload(
         "similarity": candidate.similarity if candidate else None,
         "top_k": top_k,
     }
+
+
+def _graph_rag_service(root: Path):
+    graph_dir = root / "docs" / "graph-neo4j"
+    return GraphRagService.from_csv(
+        graph_dir / "support.csv",
+        conflict_path=graph_dir / "conflict.csv",
+    )
+
+
+def _rank_medicine_combinations(
+    candidate_groups: list[list[dict[str, object]]],
+    graph: GraphRagService,
+) -> tuple[list[dict[str, object]], bool]:
+    groups = [group for group in candidate_groups if group]
+    if not groups:
+        return [], False
+
+    combination_count = prod(len(group) for group in groups)
+    ranked: list[dict[str, object]] = []
+    for combination in islice(
+        product(*groups),
+        MAX_MEDICINE_COMBINATIONS_TO_SCORE,
+    ):
+        names = [str(candidate["medicine_name"]) for candidate in combination]
+        image_scores = [
+            float(candidate["similarity"])
+            for candidate in combination
+            if candidate.get("source") == "image-rag"
+            and isinstance(candidate.get("similarity"), (int, float))
+        ]
+        score = sum(image_scores) / len(image_scores) if image_scores else 0.0
+        supports: list[str] = []
+        conflicts: list[str] = []
+        for index, first in enumerate(names):
+            for second in names[index + 1:]:
+                support = graph.support_relation(first, second)
+                if support:
+                    score += SUPPORT_SCORE_BONUS
+                    supports.append(
+                        f"{support.medicine} + {support.supported_by}: {support.reason}"
+                    )
+                conflict = graph.conflict_relation(first, second)
+                if conflict:
+                    conflicts.append(
+                        f"{conflict.medicine} ↔ {conflict.conflicts_with}: "
+                        f"{conflict.reason}"
+                    )
+        ranked.append({
+            "medicine_names": names,
+            "score": round(score, 6),
+            "support_relations": supports,
+            "conflict_warnings": conflicts,
+        })
+
+    ranked.sort(key=lambda item: float(item["score"]), reverse=True)
+    return ranked[:TOP_MEDICINE_COMBINATIONS], (
+        combination_count > MAX_MEDICINE_COMBINATIONS_TO_SCORE
+    )
+
+
+def _known_conflicts_between_groups(
+    candidate_groups: list[list[dict[str, object]]],
+    graph: GraphRagService,
+) -> list[str]:
+    warnings: list[str] = []
+    seen: set[frozenset[str]] = set()
+    for index, first_group in enumerate(candidate_groups):
+        for second_group in candidate_groups[index + 1:]:
+            for first in first_group:
+                for second in second_group:
+                    first_name = str(first["medicine_name"])
+                    second_name = str(second["medicine_name"])
+                    relation = graph.conflict_relation(first_name, second_name)
+                    if relation is None:
+                        continue
+                    pair = frozenset({
+                        first_name.casefold(),
+                        second_name.casefold(),
+                    })
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    warnings.append(
+                        f"Xung đột thuốc có trong CSV nếu hai ứng viên này đúng: "
+                        f"{relation.medicine} ↔ {relation.conflicts_with}: "
+                        f"{relation.reason}"
+                    )
+    return warnings
+
+
+def _parse_chat_history(raw_history: str) -> list[dict[str, Any]]:
+    try:
+        history = json.loads(raw_history)
+    except json.JSONDecodeError as error:
+        raise HTTPException(status_code=400, detail="Chat history must be valid JSON.") from error
+    if not isinstance(history, list):
+        raise HTTPException(status_code=400, detail="Chat history must be a JSON array.")
+
+    parsed: list[dict[str, Any]] = []
+    for message in history[-10:]:
+        if not isinstance(message, dict) or message.get("role") not in {"user", "model"}:
+            raise HTTPException(status_code=400, detail="Chat history contains an invalid role.")
+        parts = message.get("parts")
+        if not isinstance(parts, list) or not all(
+            isinstance(part, dict) and isinstance(part.get("text"), str)
+            for part in parts
+        ):
+            raise HTTPException(status_code=400, detail="Chat history contains invalid parts.")
+        parsed.append({
+            "role": message["role"],
+            "parts": [{"text": part["text"]} for part in parts],
+        })
+    return parsed
+
+
+def _parse_medicine_candidates(raw_candidates: str) -> list[str]:
+    try:
+        candidates = json.loads(raw_candidates)
+    except json.JSONDecodeError as error:
+        raise HTTPException(
+            status_code=400,
+            detail="Conversation medicine candidates must be valid JSON.",
+        ) from error
+    if not isinstance(candidates, list) or len(candidates) > 10:
+        raise HTTPException(
+            status_code=400,
+            detail="Conversation medicine candidates must be an array of at most 10 names.",
+        )
+
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip() or len(candidate) > 160:
+            raise HTTPException(
+                status_code=400,
+                detail="Conversation medicine candidates contain an invalid name.",
+            )
+        name = candidate.strip()
+        key = name.casefold()
+        if key not in seen:
+            parsed.append(name)
+            seen.add(key)
+    return parsed
 
 
 @router.get("/health")
@@ -518,3 +688,760 @@ async def medicine_pipeline(
         image_similarity=None,
         predictions=predictions,
     )
+
+
+@router.post("/medicine-chat", response_model=FullRagResponse)
+async def medicine_chat(
+    question: str = Form(...),
+    image: UploadFile | None = File(None),
+    history: str = Form("[]"),
+    medicine_candidates: str = Form("[]"),
+    conversation_id: str = Form(""),
+) -> FullRagResponse:
+    """Answer text-only or image-assisted medicine questions conversationally."""
+    question = question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="Question must not be empty.")
+    parsed_history = _parse_chat_history(history)
+    parsed_medicine_candidates = _parse_medicine_candidates(medicine_candidates)
+    root = Path(__file__).resolve().parents[2]
+    if not conversation_id:
+        conversation_id = uuid4().hex
+    if not re.fullmatch(r"[0-9a-f]{32}", conversation_id):
+        raise HTTPException(status_code=422, detail="Invalid conversation id.")
+    workflow = WorkflowRunArtifacts(root, conversation_id)
+    workflow.write_json(
+        "input/request.json",
+        {
+            "question": question,
+            "history": parsed_history,
+            "has_image": image is not None,
+            "conversation_medicine_candidates": parsed_medicine_candidates,
+        },
+    )
+    workflow.add_step(
+        "chat_input",
+        "Câu hỏi và ngữ cảnh",
+        "completed",
+        "Đã lưu nội dung lượt chat để đối chiếu kết quả.",
+        [workflow.artifact("input/request.json", "Xem nội dung đầu vào")],
+    )
+    intent_name = None
+    if image is None:
+        try:
+            decision = await run_in_threadpool(classify_intent, question)
+        except IntentRoutingError as error:
+            logger.warning("Semantic intent routing failed: %s", error)
+            workflow.add_step(
+                "intent_routing",
+                "Xác định nội dung cần hỗ trợ",
+                "error",
+                str(error),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": str(error),
+                    "workflow_run": workflow.response_data(),
+                },
+            ) from error
+
+        selected_intent = (
+            decision.name if decision.name in INTENT_LABELS else None
+        )
+        intent_name = selected_intent or "general_chat"
+        workflow.write_json(
+            "intent_routing/results.json",
+            {
+                "intent": selected_intent,
+                "confidence": decision.confidence,
+                "fallback": selected_intent is None,
+            },
+        )
+        workflow.add_step(
+            "intent_routing",
+            "Xác định nội dung cần hỗ trợ",
+            "completed" if selected_intent else "warning",
+            (
+                f"Đã nhận diện yêu cầu: {INTENT_LABELS[selected_intent]}."
+                if selected_intent
+                else "Chưa đủ chắc chắn để tra cứu thuốc; xử lý như trò chuyện thông thường."
+            ),
+            [workflow.artifact(
+                "intent_routing/results.json",
+                "Xem kết quả phân loại",
+            )],
+        )
+
+    if image is None and intent_name == "greeting":
+        answer = (
+            "Chào bạn! 👋\n\n"
+            "Mình là **Trợ lý thông tin thuốc của Medicine AI**. "
+            "Mình có thể giúp tra cứu công dụng, cách dùng, lưu ý và "
+            "thông tin tương tác thuốc có trong dữ liệu hiện có.\n\n"
+            "Bạn có thể gửi **tên thuốc** hoặc **ảnh hộp, vỉ hay viên thuốc** "
+            "để bắt đầu. Thông tin chỉ mang tính tham khảo, không thay thế "
+            "tư vấn của bác sĩ hoặc dược sĩ."
+        )
+        workflow.write_json(
+            "assistant/answer.json",
+            {"model": "Medicine AI", "answer": answer},
+        )
+        workflow.add_step(
+            "assistant",
+            "Trả lời",
+            "completed",
+            "Đã phản hồi lời chào.",
+            [workflow.artifact("assistant/answer.json", "Xem nội dung trả lời")],
+        )
+        return FullRagResponse(
+            answer=answer,
+            medicine_name=None,
+            source=None,
+            image_status="not_run",
+            workflow_run=workflow.response_data(),
+        )
+
+    if image is None and intent_name == "medicine_list":
+        try:
+            matches = _text_rag_service().find_medicines_by_indication(question)
+        except (FileNotFoundError, ImportError, ValueError, RuntimeError) as error:
+            logger.warning("Local indication lookup failed: %s", error)
+            workflow.add_step(
+                "local_indication_search",
+                "Tra cứu thuốc theo công dụng",
+                "error",
+                str(error),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": str(error),
+                    "workflow_run": workflow.response_data(),
+                },
+            ) from error
+
+        results = [
+            {
+                "medicine_name": chunk.medicine_name,
+                "indication": chunk.text,
+                "source": chunk.source,
+            }
+            for chunk in matches
+        ]
+        if matches:
+            medicine_lines = "\n".join(
+                f"- **{chunk.medicine_name}** — {chunk.text}"
+                for chunk in matches
+            )
+            answer = (
+                "Trong dữ liệu thuốc hiện có, các thuốc có thông tin ghi rõ "
+                "liên quan đến nội dung bạn hỏi gồm:\n\n"
+                f"{medicine_lines}\n\n"
+                "Đây là thông tin tra cứu, không phải khuyến nghị tự dùng. "
+                "Chỉ từ triệu chứng thì chưa thể xác định thuốc nào phù hợp "
+                "với bạn; hãy hỏi bác sĩ hoặc dược sĩ."
+            )
+            summary = f"Tìm thấy {len(matches)} thuốc trong phần công dụng."
+            status = "completed"
+        else:
+            answer = (
+                "Mình chưa tìm thấy thông tin công dụng khớp với nội dung bạn "
+                "hỏi trong dữ liệu thuốc hiện có, nên chưa thể liệt kê thuốc "
+                "một cách đáng tin cậy. Bạn có thể cho mình biết tên thuốc "
+                "cụ thể để tra cứu thông tin của thuốc đó."
+            )
+            summary = "Không tìm thấy thuốc có công dụng khớp trong dữ liệu."
+            status = "warning"
+
+        workflow.write_json(
+            "indication_search/results.json",
+            {
+                "question": question,
+                "matched_medicines": results,
+            },
+        )
+        workflow.add_step(
+            "local_indication_search",
+            "Tra cứu thuốc theo công dụng",
+            status,
+            summary,
+            [workflow.artifact(
+                "indication_search/results.json",
+                "Xem các kết quả phù hợp",
+            )],
+        )
+        workflow.write_json(
+            "assistant/answer.json",
+            {"model": "Medicine AI", "answer": answer},
+        )
+        workflow.add_step(
+            "assistant",
+            "Trả lời",
+            "completed",
+            "Đã trình bày các kết quả có ghi nhận trong dữ liệu.",
+            [workflow.artifact(
+                "assistant/answer.json",
+                "Xem nội dung trả lời",
+            )],
+        )
+        return FullRagResponse(
+            answer=answer,
+            medicine_name=None,
+            source=None,
+            image_status="not_run",
+            workflow_run=workflow.response_data(),
+        )
+
+    if image is None and intent_name == "general_chat":
+        try:
+            from app.services.deepseek_chat import DeepSeekChatService
+
+            service = DeepSeekChatService()
+            answer = service.generate_general_response(question, parsed_history)
+        except (ImportError, ValueError, RuntimeError) as error:
+            logger.warning("General chat failed: %s", error)
+            workflow.add_step(
+                "assistant",
+                "Trả lời",
+                "error",
+                str(error),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": str(error),
+                    "workflow_run": workflow.response_data(),
+                },
+            ) from error
+
+        workflow.write_json(
+            "assistant/answer.json",
+            {"model": service.model, "answer": answer},
+        )
+        workflow.add_step(
+            "assistant",
+            "Trả lời",
+            "completed",
+            f"Được tạo bởi {service.model}.",
+            [workflow.artifact("assistant/answer.json", "Xem nội dung trả lời")],
+        )
+        return FullRagResponse(
+            answer=answer,
+            medicine_name=None,
+            source=None,
+            image_status="not_run",
+            workflow_run=workflow.response_data(),
+        )
+
+    try:
+        from app.services.deepseek_chat import DeepSeekChatService
+
+        graph = _graph_rag_service(root)
+        text_rag = None
+        text_rag_outputs: list[dict[str, str | None]] = []
+        assistant_display_names: dict[str, str] = {}
+        predictions: list[dict[str, object]] = []
+        assistant_predictions: list[dict[str, object]] = []
+        candidate_groups: list[list[dict[str, object]]] = []
+        candidate_combinations: list[dict[str, object]] = []
+        graph_warnings: list[str] = []
+        text_sections: list[str] = []
+        sources: list[str] = []
+        medicine_names: list[str] = []
+        image_status = "not_run"
+        image_match_found = False
+        conversation_candidates_used = False
+
+        if image is not None:
+            if image.content_type and not image.content_type.startswith("image/"):
+                raise HTTPException(status_code=415, detail="Uploaded file is not an image.")
+            content = await image.read(MAX_GEMINI_IMAGE_BYTES + 1)
+            if len(content) > MAX_GEMINI_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Image exceeds 10 MB.")
+            if not content:
+                raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+
+            import cv2
+            import numpy as np
+
+            decoded = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+            if decoded is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded file is not a valid image.",
+                )
+
+            from app.services.medicine_pipeline import MedicinePipeline
+
+            objects = MedicinePipeline.from_root(root).run(
+                decoded,
+                workflow.run_id,
+                workflow=workflow,
+            )
+            for index, item in enumerate(objects, 1):
+                classification = item.detection.classification
+                if classification is None:
+                    graph_warnings.append(
+                        f"Đối tượng {index}: chưa phân loại được hộp, vỉ hoặc viên."
+                    )
+                    prediction = {"object": index, "type": None, "top_k": []}
+                    predictions.append(prediction)
+                    assistant_predictions.append(prediction)
+                    continue
+
+                if classification.label in {"hop", "vi"}:
+                    ocr_text = item.ocr_text or classification.ocr_text
+                    candidates = []
+                    if ocr_text:
+                        image_match_found = True
+                        candidates.append({
+                            "medicine_name": ocr_text,
+                            "source": "ocr",
+                            "similarity": None,
+                        })
+                        candidate_groups.append(candidates)
+                    else:
+                        graph_warnings.append(
+                            f"Đối tượng {index}: OCR chưa đọc được tên thuốc."
+                        )
+                    prediction = {
+                        "object": index,
+                        "type": classification.label,
+                        "ocr_text": ocr_text,
+                        "confidence": classification.confidence,
+                        "top_k": candidates,
+                    }
+                    predictions.append(prediction)
+                    assistant_predictions.append(prediction)
+                    continue
+
+                if classification.label == "vien":
+                    image_result = item.image_rag
+                    image_candidates = image_result.candidates[:3] if image_result else ()
+                    threshold = image_result.threshold if image_result else 1.0
+                    eligible_candidates = [
+                        candidate
+                        for candidate in image_candidates
+                        if candidate.similarity >= threshold
+                    ]
+                    candidates = [
+                        {
+                            "medicine_name": candidate.medicine_name,
+                            "source": "image-rag",
+                            "similarity": candidate.similarity,
+                        }
+                        for candidate in image_candidates
+                    ]
+                    if eligible_candidates:
+                        candidate_groups.append([
+                            {
+                                "medicine_name": candidate.medicine_name,
+                                "source": "image-rag",
+                                "similarity": candidate.similarity,
+                            }
+                            for candidate in eligible_candidates
+                        ])
+                        if image_result and image_result.status == "match":
+                            image_match_found = True
+                        if len(eligible_candidates) < len(image_candidates):
+                            graph_warnings.append(
+                                f"Đối tượng {index}: ứng viên dưới ngưỡng tương đồng "
+                                "được loại khỏi câu trả lời và chỉ lưu để bạn xem lại."
+                            )
+                    else:
+                        if candidates:
+                            graph_warnings.append(
+                                f"Đối tượng {index}: độ tương đồng dưới ngưỡng; "
+                                "ứng viên chỉ lưu để người dùng xem lại."
+                            )
+                        else:
+                            graph_warnings.append(
+                                f"Đối tượng {index}: Image RAG chưa tìm được ứng viên."
+                            )
+                    predictions.append({
+                        "object": index,
+                        "type": classification.label,
+                        "confidence": classification.confidence,
+                        "top_k": candidates,
+                    })
+                    assistant_predictions.append({
+                        "object": index,
+                        "type": classification.label,
+                        "confidence": classification.confidence,
+                        "threshold": threshold,
+                        "top_k": [
+                            {
+                                "medicine_name": candidate.medicine_name,
+                                "similarity": candidate.similarity,
+                            }
+                            for candidate in eligible_candidates
+                        ],
+                    })
+                    continue
+
+                graph_warnings.append(
+                    f"Đối tượng {index}: nhãn phân loại không được hỗ trợ "
+                    f"({classification.label})."
+                )
+                prediction = {
+                    "object": index,
+                    "type": classification.label,
+                    "top_k": [],
+                }
+                predictions.append(prediction)
+                assistant_predictions.append(prediction)
+
+            candidate_combinations, combinations_truncated = (
+                _rank_medicine_combinations(candidate_groups, graph)
+            )
+            graph_warnings.extend(
+                _known_conflicts_between_groups(candidate_groups, graph)
+            )
+            if combinations_truncated:
+                graph_warnings.append(
+                    "Có quá nhiều tổ hợp ứng viên; chỉ 5.000 tổ hợp đầu được chấm điểm."
+                )
+            if not candidate_combinations and objects:
+                graph_warnings.append(
+                    "Chưa có tên thuốc đủ rõ để tạo tổ hợp ứng viên."
+                )
+
+            for combination in candidate_combinations:
+                names = combination["medicine_names"]
+                if isinstance(names, list):
+                    for name in names:
+                        if isinstance(name, str) and name not in medicine_names:
+                            medicine_names.append(name)
+
+            if medicine_names:
+                text_rag = _text_rag_service()
+                for name in medicine_names:
+                    text_answer, matched_medicine_name, source = text_rag.answer(
+                        question,
+                        name,
+                    )
+                    if matched_medicine_name and (
+                        source or matched_medicine_name != name
+                    ):
+                        assistant_display_names[name] = matched_medicine_name
+                    text_rag_outputs.append({
+                        "medicine_name": name,
+                        "answer": text_answer,
+                        "source": source or None,
+                    })
+                    text_sections.append(f"{name}:\n{text_answer}")
+                    if source:
+                        sources.append(source)
+            graph_context = graph.context_for([
+                assistant_display_names.get(name, name)
+                for name in medicine_names
+            ])
+            image_status = "match" if image_match_found else "unknown"
+        else:
+            medicine_names = graph.mentioned_medicines(question)
+            history_text = "\n".join(
+                part["text"]
+                for message in parsed_history
+                if message["role"] == "user"
+                for part in message["parts"]
+            )
+            if not medicine_names:
+                medicine_names = graph.mentioned_medicines(history_text)
+            if not medicine_names:
+                persisted_candidates = previous_image_candidates(
+                    root,
+                    conversation_id,
+                )
+                if persisted_candidates is not None:
+                    parsed_medicine_candidates = persisted_candidates
+                if parsed_medicine_candidates:
+                    medicine_names = parsed_medicine_candidates
+                    conversation_candidates_used = True
+            if not medicine_names:
+                answer = (
+                    "Mình chưa nhận ra tên thuốc cụ thể trong câu hỏi nên chưa thể "
+                    "tra cứu chính xác. Bạn muốn hỏi về thuốc nào? Hãy gửi tên thuốc "
+                    "hoặc ảnh hộp, vỉ để mình kiểm tra đúng loại nhé."
+                )
+                workflow.write_json(
+                    "medicine_lookup/results.json",
+                    {
+                        "matched_medicines": [],
+                        "source": "not_found",
+                    },
+                )
+                workflow.add_step(
+                    "medicine_lookup",
+                    "Tìm tên thuốc trong câu hỏi",
+                    "warning",
+                    "Chưa tìm thấy tên thuốc cụ thể; chưa tra cứu thuốc để tránh nhầm kết quả.",
+                    [workflow.artifact(
+                        "medicine_lookup/results.json",
+                        "Xem kết quả nhận diện tên thuốc",
+                    )],
+                )
+                workflow.write_json(
+                    "assistant/answer.json",
+                    {"model": "Medicine AI", "answer": answer},
+                )
+                workflow.add_step(
+                    "assistant",
+                    "Trả lời",
+                    "completed",
+                    "Đã hỏi lại tên thuốc cần tra cứu.",
+                    [workflow.artifact(
+                        "assistant/answer.json",
+                        "Xem nội dung trả lời",
+                    )],
+                )
+                return FullRagResponse(
+                    answer=answer,
+                    medicine_name=None,
+                    source=None,
+                    image_status="not_run",
+                    workflow_run=workflow.response_data(),
+                )
+
+            workflow.write_json(
+                "medicine_lookup/results.json",
+                {
+                    "matched_medicines": medicine_names,
+                    "source": (
+                        "previous_image_candidates"
+                        if conversation_candidates_used
+                        else "question_or_user_history"
+                    ),
+                },
+            )
+            workflow.add_step(
+                "medicine_lookup",
+                "Tìm tên thuốc trong câu hỏi và cuộc trò chuyện",
+                "completed",
+                (
+                    "Đang tiếp tục tra cứu các ứng viên từ ảnh đã gửi trước đó."
+                    if conversation_candidates_used
+                    else f"Đã tìm thấy {len(medicine_names)} thuốc cần tra cứu."
+                ),
+                [workflow.artifact(
+                    "medicine_lookup/results.json",
+                    "Xem tên thuốc được dùng để tra cứu",
+                )],
+            )
+            text_rag = _text_rag_service()
+            for name in medicine_names[:10]:
+                text_answer, matched_medicine_name, source = text_rag.answer(
+                    question,
+                    name,
+                )
+                if matched_medicine_name and (
+                    source or matched_medicine_name != name
+                ):
+                    assistant_display_names[name] = matched_medicine_name
+                text_rag_outputs.append({
+                    "medicine_name": name,
+                    "answer": text_answer,
+                    "source": source or None,
+                })
+                text_sections.append(f"{name}:\n{text_answer}")
+                if source:
+                    sources.append(source)
+            graph_warnings.extend(
+                _known_conflicts_between_groups(
+                    [[{"medicine_name": name}] for name in medicine_names],
+                    graph,
+                )
+            )
+            graph_context = graph.context_for([
+                assistant_display_names.get(name, name)
+                for name in medicine_names
+            ])
+
+        if text_rag_outputs:
+            workflow.write_json("text_search/results.json", text_rag_outputs)
+            workflow.add_step(
+                "text_search",
+                "Tra cứu thông tin thuốc",
+                "completed",
+                f"Đã thu được {len(text_rag_outputs)} kết quả tra cứu.",
+                [workflow.artifact(
+                    "text_search/results.json",
+                    "Xem nội dung và nguồn tra cứu",
+                )],
+            )
+        relation_results = {
+            "medicine_names": medicine_names,
+            "relations": graph_context,
+            "warnings": graph_warnings,
+            "candidate_combinations": candidate_combinations,
+        }
+        workflow.write_json("medicine_relations/results.json", relation_results)
+        workflow.add_step(
+            "medicine_relations",
+            "Kiểm tra mối liên quan giữa các thuốc",
+            "warning" if graph_warnings else "completed",
+            (
+                "Có lưu ý cần xem lại."
+                if graph_warnings
+                else f"Đã kiểm tra {len(medicine_names)} thuốc."
+            ),
+            [workflow.artifact(
+                "medicine_relations/results.json",
+                "Xem chi tiết kết quả",
+            )],
+        )
+
+        context_parts = [
+            "Text RAG results:\n" + "\n\n".join(text_sections),
+            graph_context,
+        ]
+        if predictions:
+            context_parts.insert(
+                0,
+                "Medicine detections and per-object candidates:\n"
+                + json.dumps(assistant_predictions, ensure_ascii=False),
+            )
+        if candidate_combinations:
+            context_parts.append(
+                "Top-3 candidate combinations ranked by Image RAG similarity "
+                "and explicit support relations:\n"
+                + json.dumps(candidate_combinations, ensure_ascii=False)
+            )
+        if conversation_candidates_used:
+            context_parts.insert(
+                0,
+                "Medicines from the previous image are unconfirmed candidates: "
+                + ", ".join(medicine_names),
+            )
+        if graph_warnings:
+            context_parts.append(
+                "Warnings (do not discard visually recognized candidates):\n"
+                + "\n".join(graph_warnings)
+            )
+        if image is not None:
+            for group in candidate_groups:
+                for candidate in group:
+                    name = candidate.get("medicine_name")
+                    if (
+                        candidate.get("source") == "image-rag"
+                        and isinstance(name, str)
+                    ):
+                        assistant_display_names.setdefault(
+                            name,
+                            "ứng viên từ ảnh chưa được xác nhận",
+                        )
+        elif conversation_candidates_used:
+            for name in medicine_names:
+                assistant_display_names.setdefault(
+                    name,
+                    "ứng viên từ ảnh chưa được xác nhận",
+                )
+        context = "\n\n".join(context_parts)
+        for dataset_name, display_name in assistant_display_names.items():
+            if dataset_name != display_name:
+                context = context.replace(dataset_name, display_name)
+        service = DeepSeekChatService()
+        additional_instruction = (
+            "Do not diagnose from symptoms, prescribe medicine, or invent dosage "
+            "advice. Treat names read from images or found by visual similarity as "
+            "unconfirmed candidates. For image candidates, only mention candidates "
+            "whose similarity meets the supplied threshold; do not present "
+            "below-threshold candidates as possible identifications, and do not "
+            "invent candidate names absent from the supplied results. Only mention "
+            "medicine interactions when they "
+            "are explicitly present in the supplied information, and explain that "
+            "they have not been independently confirmed. Do not use technical terms "
+            "or name internal tools, models, or file formats in the answer. A missing "
+            "record does not prove that a medicine combination is safe. If relevant "
+            "details are missing, ask one focused follow-up question and do not assume "
+            "the user takes a candidate medicine. When local medicine lookup provides "
+            "a display name, use that name instead of any internal dataset label."
+        )
+        if conversation_candidates_used:
+            additional_instruction += (
+                " When a message has no medicine name but conversation medicine "
+                "candidates are supplied, interpret it as a follow-up about those "
+                "candidates; do not ask the user to repeat their names."
+            )
+        answer = service.generate_from_context(
+            question,
+            context,
+            parsed_history,
+            additional_instruction=additional_instruction,
+        )
+        workflow.write_json(
+            "assistant/answer.json",
+            {"model": service.model, "answer": answer},
+        )
+        workflow.add_step(
+            "assistant",
+            "Câu trả lời cuối cùng",
+            "completed",
+            f"Được tạo bởi {service.model}.",
+            [workflow.artifact("assistant/answer.json", "Xem nội dung trả lời")],
+        )
+    except (FileNotFoundError, ImportError, ValueError, RuntimeError) as error:
+        logger.warning("Medicine chat failed: %s", error)
+        workflow.add_step(
+            "error",
+            "Bước xử lý chưa hoàn tất",
+            "error",
+            str(error),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": str(error),
+                "workflow_run": workflow.response_data(),
+            },
+        ) from error
+
+    return FullRagResponse(
+        answer=answer,
+        medicine_name=medicine_names[0] if medicine_names else None,
+        source=sources[0] if sources else None,
+        image_status=image_status,
+        predictions=predictions,
+        graph_warnings=graph_warnings,
+        candidate_combinations=candidate_combinations,
+        workflow_run=workflow.response_data(),
+    )
+
+
+@router.get(
+    "/workflow-runs/{conversation_id}/{run_id}/files/{artifact_path:path}",
+    include_in_schema=False,
+)
+def workflow_artifact(
+    conversation_id: str,
+    run_id: str,
+    artifact_path: str,
+) -> FileResponse:
+    root = Path(__file__).resolve().parents[2]
+    try:
+        path = resolve_workflow_artifact(
+            root,
+            conversation_id,
+            run_id,
+            artifact_path,
+        )
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    import mimetypes
+
+    media_type, _ = mimetypes.guess_type(path.name)
+    return FileResponse(
+        path,
+        media_type=media_type or "application/octet-stream",
+        headers={
+            "Content-Disposition": "inline",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/workflow-runs", include_in_schema=False)
+def clear_workflow_outputs() -> dict[str, int]:
+    root = Path(__file__).resolve().parents[2]
+    return {"deleted_folders": clear_workflow_runs(root)}

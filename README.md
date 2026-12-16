@@ -162,40 +162,25 @@ là ma trận của detector
 giữa `object` và `background`; ô `object → object` là dự đoán đúng, không phải
 ma trận phân loại `hop/vi/thuoc`.
 
-## 3.2. Branch YOLO + MobileNet phân loại loại vật thể
+## 3.2. YOLO và CNN phân loại loại vật thể
 
-Branch triển khai phần này là:
+YOLO phát hiện từng vùng thuốc và lưu crop. CNN của Nhựt ở branch
+`feature/train-cnn-nhut` là **ConvNeXt-Tiny classifier** với ba nhãn `HOP`,
+`VI`, `VIEN`; checkpoint `models/final_model.pt` được dùng để phân loại crop.
+MobileNet `pill_mobilenet_embedding.pt` là model khác, tạo embedding cho Image
+RAG để tìm ảnh viên thuốc tương tự.
 
-```text
-feature/yolo-mobilenet-type-classification
-```
-
-Luồng của branch:
-
-```text
-POST /api/v1/predict
-    -> YOLO phát hiện từng vùng
-    -> lưu crop
-    -> MobileNetV3 phân loại mỗi crop: hop, vi hoặc thuoc
-    -> trả bounding box + hai confidence
-```
-
-Code nằm ở:
+Luồng hiện tại là:
 
 ```text
-app/services/detection.py       # YOLO
-app/services/classification.py  # MobileNetV3 3 lớp
-app/services/pipeline.py        # nối hai model
-app/api/routes.py               # endpoint upload ảnh
+YOLO phát hiện vùng → ConvNeXt phân loại hộp/vỉ/viên
+                   → hộp/vỉ: OCR
+                   → viên: MobileNet embedding → Image RAG tìm tên thuốc
 ```
 
-MobileNet hiện có trong thư mục cũ (`mobilenet_thuoc_best*.pth`) là model phân
-loại **tên thuốc**, không phải model 3 lớp `hop/vi/thuoc`, nên không được đổi
-tên rồi dùng nhầm vào branch này. Cần đặt checkpoint đã train đúng 3 lớp tại:
-
-```text
-models/mobilenet/type_classifier.pth
-```
+`mobilenet_thuoc_best*.pth` trong các thư mục cũ là model nhận diện tên thuốc,
+không phải classifier loại bao bì; không đổi tên file để dùng thay checkpoint
+ConvNeXt.
 
 Endpoint trả dạng:
 
@@ -217,8 +202,9 @@ Endpoint trả dạng:
 }
 ```
 
-Nếu chưa có `type_classifier.pth`, endpoint sẽ không được xem là đã hoàn
-thiện; hãy train model 3 lớp trước khi tạo PR merge vào `main`.
+Checkpoint ConvNeXt lớn, được bỏ qua bởi Git; nếu chưa có trong thư mục `models`,
+tải checkpoint đã huấn luyện từ branch `feature/train-cnn-nhut` như hướng dẫn
+ở phần workflow bên dưới.
 
 ## 4. Cấu trúc thư mục
 
@@ -299,13 +285,13 @@ data/pill_index/
 ```
 
 Phụ trách fine-tune embedding model cho ảnh viên thuốc, xây FAISS index và ánh
-xạ kết quả tới metadata thuốc. Nhánh này không sửa phần MobileNet phân loại
-`hop/vi/thuoc` của nhánh khác.
+xạ kết quả tới metadata thuốc. Nhánh này không sửa phần CNN phân loại
+`HOP/VI/VIEN` trong branch `feature/train-cnn-nhut`.
 
 Có thể test ngay bằng MobileNetV3 pretrained, chưa cần checkpoint đã fine-tune:
 
 1. Hoàn thiện dataset và YOLO.
-2. Hoàn thiện MobileNet phân loại `hop/vi/thuoc`.
+2. Hoàn thiện CNN phân loại `HOP/VI/VIEN` từ branch `feature/train-cnn-nhut`.
 3. Train embedding model cho ảnh viên.
 4. Xây FAISS index và metadata.
 5. Thêm VLM sau khi retrieval đã trả metadata đáng tin cậy.
@@ -509,8 +495,8 @@ Tạo index Text RAG local một lần (lần đầu model embedding có thể c
 .\.venv\Scripts\python.exe scripts\build_text_index.py
 ```
 
-Lệnh này đọc `docs/rag-text/thuoc_48.csv`, tạo embedding TF-IDF hoàn toàn
-offline và tạo:
+Lệnh này đọc `docs/rag-text/thuoc_48.csv` (hỗ trợ UTF-8 và Windows-1258),
+tạo embedding TF-IDF hoàn toàn offline và tạo:
 
 ```text
 data/text_index/text.index
@@ -533,25 +519,153 @@ Text RAG để trả lời. Image index cần được tạo trước bằng
 
 ### Chat pipeline local + LLM diễn đạt
 
-Web chat dùng `POST /api/v1/rag-chat`. Ảnh và câu hỏi được nhận ở máy local,
-sau đó chạy theo thứ tự:
+Web chat mặc định dùng `POST /api/v1/medicine-chat`, nhận câu hỏi văn bản và
+ảnh tùy chọn. Tin nhắn chữ được Semantic Router phân loại bằng các câu mẫu và
+embedding đa ngôn ngữ chạy local; DeepSeek chỉ tạo câu trả lời, không phân loại.
+Các luồng gồm chào hỏi, liệt kê thuốc theo công dụng, tra cứu thuốc và trò chuyện
+thông thường. Câu không đủ độ tin cậy để vào luồng tra cứu sẽ đi vào trò chuyện
+thông thường, không gọi RAG thuốc. Câu hỏi về thuốc dùng Text RAG và Graph RAG;
+yêu cầu liệt kê chỉ tìm trong mục "Chỉ định"; chat thông thường chỉ gửi nội dung
+hội thoại tới DeepSeek. Encoder được tải và cache khi chạy lần đầu. API key chỉ
+được đọc ở backend từ `DEEPSEEK_API_KEY`; không gửi key xuống trình duyệt.
+
+Khi có ảnh, endpoint chạy pipeline đầy đủ:
 
 ```text
-ảnh → YOLO local → nhiều crop thuốc → top-3 Image RAG cho từng crop
-     → Graph RAG re-rank theo quan hệ hỗ trợ → Text RAG riêng từng thuốc
-     → kết quả RAG dạng text
-     → Gemini chỉ diễn đạt câu trả lời hội thoại
+ảnh → YOLO local → crop từng vật thể → ConvNeXt phân lớp hộp/vỉ/viên
+     → hộp/vỉ: OCR tên thuốc
+     → viên: top-3 Image RAG cho từng crop
+     → Graph RAG xếp hạng tổ hợp bằng độ tương đồng ảnh và quan hệ hỗ trợ
+     → Text RAG cho các ứng viên → DeepSeek Flash trả lời theo lịch sử hội thoại
 ```
 
-Ảnh không được gửi trực tiếp cho Gemini trong luồng này. Gemini chỉ nhận
-context dạng text do các thành phần local tạo ra. Vì vậy YOLO model, Image
-FAISS index, Text FAISS index, Graph RAG CSV và knowledge base phải tồn tại
-trên máy local.
-Nếu thiếu artifact, API trả lỗi rõ ràng thay vì tự tạo kết quả giả.
-Nếu một ảnh có nhiều viên, API trả `predictions` riêng cho từng crop và giữ
-top-3 ứng viên Image RAG. Graph RAG chỉ dùng quan hệ hỗ trợ có trong dữ liệu;
-`support.csv` chưa có dữ liệu xung đột thuốc, nên hệ thống cảnh báo khi không
-tìm thấy quan hệ thay vì tự khẳng định hai thuốc xung đột.
+Mỗi lượt chat trả thêm thông tin `workflow_run` và có mục **Kiểm tra quy trình
+xử lý** bên dưới câu trả lời. Các tệp được nhóm theo lượt trong
+`data/processed/workflow_runs/<conversation_id>/<run_id>/`. Thư mục `input/`
+lưu câu hỏi, lịch sử gần nhất và ảnh gốc nếu có. Với ảnh, thư mục còn có ảnh
+YOLO đánh dấu vùng phát hiện, từng crop, kết quả phân loại, OCR hoặc danh sách
+ảnh thuốc gần giống, cùng các bước tra cứu và câu trả lời. Có thể mở ảnh/JSON
+trực tiếp từ giao diện. Với câu hỏi chữ, workflow cũng lưu route được chọn,
+độ tin cậy và các bước tra cứu đã chạy.
+Các ứng viên thuốc từ ảnh gần nhất được giữ làm ngữ cảnh cho câu hỏi tiếp theo;
+ứng viên vẫn được xem là chưa xác nhận và không được hiểu là thuốc người dùng
+đang uống. Nếu khôi phục một cuộc trò chuyện cũ không còn danh sách ứng viên ở
+trình duyệt, backend lấy tên thuốc từ kết quả có cấu trúc của lượt xử lý ảnh gần
+nhất, không trích tên từ câu trả lời tự nhiên của AI.
+Nhấn **Cuộc trò chuyện mới** sẽ xóa các thư mục workflow cũ; dữ liệu của lượt
+hiện tại được giữ tối đa 30 ngày và thư mục hết hạn được dọn định kỳ khi server
+đang chạy.
+
+Graph RAG đọc các quan hệ hỗ trợ từ `support.csv` và xung đột từ
+`conflict.csv`. Quan hệ hỗ trợ cộng điểm nhẹ khi xếp hạng; xung đột được trả
+về dưới dạng cảnh báo, không làm mất ứng viên đã nhận diện bằng ảnh. Không tìm
+thấy quan hệ trong CSV không đồng nghĩa với việc phối hợp thuốc an toàn.
+Ảnh không được gửi lên DeepSeek; model chỉ nhận câu hỏi và context text từ các
+thành phần local. Web chat dùng `deepseek-flash` ở chế độ non-thinking và giới
+hạn đầu ra 2.048 tokens để giảm chi phí. Nếu thiếu YOLO/CNN checkpoint,
+Image/Text FAISS index, knowledge base, Graph RAG CSV hoặc
+`DEEPSEEK_API_KEY`, API trả lỗi thay vì tạo giả. Checkpoint CNN phân lớp cần có
+tại `models/final_model.pt` hoặc được cấu hình bằng `TYPE_MODEL_PATH`.
+
+#### Contract và các tình huống của `/api/v1/medicine-chat`
+
+Gửi `multipart/form-data` gồm `question` (bắt buộc), `image` (file ảnh, tùy
+chọn), `history` (JSON string tùy chọn, mặc định `[]`) và
+`medicine_candidates` (tên ứng viên từ ảnh trước, JSON array tùy chọn, tối đa
+10 tên). History chỉ nhận `role` là `user`/`model`, các `parts` phải chứa text;
+endpoint chỉ dùng 10 tin nhắn gần nhất. Endpoint nhận file upload, không nhận
+URL ảnh trực tiếp.
+
+- **Không có ảnh:** Semantic Router chọn route dựa trên câu mẫu đã khai báo.
+  Chào hỏi được trả lời trực tiếp; chat thông thường không gọi RAG; yêu cầu
+  liệt kê thuốc chỉ tìm trong mục "Chỉ định"; câu hỏi về thuốc truy vấn Text RAG
+  và Graph RAG khi xác định được thuốc. Nếu không đủ tin cậy để chọn route, câu
+  được xử lý như chat thông thường. `image_status=not_run`.
+- **Gửi ảnh:** ảnh được giữ trong tin nhắn đã gửi, còn phần đính kèm trên thanh
+  nhập sẽ tự xóa sau khi đưa ảnh vào yêu cầu.
+- **Có ảnh và OCR đọc được tên trên hộp/vỉ:** trả loại vật thể, confidence,
+  OCR text và đưa OCR text vào các bước Graph/Text RAG như ứng viên.
+- **Có ảnh và phân loại là viên:** MobileNet embedding truy vấn Image RAG.
+  Chỉ ứng viên vượt threshold mới được dùng để xếp hạng tổ hợp, tra cứu Text RAG
+  và tạo câu trả lời. Ứng viên dưới threshold vẫn xem được trong kết quả
+  MobileNet của workflow để người dùng kiểm tra, nhưng không được trình bày như
+  nhận diện hợp lệ.
+- **YOLO không tìm thấy vật thể, OCR không đọc được, hoặc Image RAG không có
+  ứng viên:** trả các cảnh báo/kết quả tương ứng; không có tên thuốc được xác
+  nhận. DeepSeek nhận giới hạn này để có thể hỏi người dùng ảnh/thông tin rõ hơn.
+- **Nhiều vật thể:** xếp hạng tối đa 5.000 tổ hợp, trả top-3. Điểm dùng độ
+  tương đồng Image RAG trung bình cộng `0.05` cho mỗi quan hệ hỗ trợ. Xung đột
+  chỉ tạo cảnh báo, không trừ điểm hoặc loại ứng viên.
+
+Response gồm `answer`, `medicine_name`, `source`, `image_status`, `predictions`,
+`graph_warnings`, `candidate_combinations` và `workflow_run`. `predictions`
+chứa nhãn và confidence theo từng vật thể; `top_k` chứa OCR/Image RAG
+candidates. `source` hiện là nguồn Text RAG đầu tiên; `image_similarity` không
+được endpoint này điền (trả `null`). Với lỗi `503`, `detail` gồm `message` và
+`workflow_run` để vẫn mở được các kết quả đã hoàn thành trước khi pipeline dừng.
+Không có quan hệ trong CSV không có nghĩa là phối hợp thuốc an toàn;
+OCR/Image RAG chỉ là ứng viên, không xác nhận thuốc.
+
+Các lỗi input chính: `422` thiếu/câu hỏi rỗng; `400` history sai JSON hoặc ảnh
+rỗng/hỏng; `413` ảnh trên 10 MB; `415` MIME không phải ảnh; `503` thiếu model,
+index, dữ liệu, thư viện ML hoặc cấu hình/kết nối DeepSeek.
+
+#### CNN phân lớp của Nhựt
+
+Checkpoint mặc định là **ConvNeXt-Tiny classifier**, không phải MobileNet. Tên
+lớp là `HOP`, `VI`, `VIEN`; code pipeline chuẩn hóa thành `hop`, `vi`, `vien`.
+Classifier cũng hỗ trợ checkpoint **Swin-T** có `model_id=swin_t`; có thể thử
+checkpoint trong thư mục tải về bằng cách đặt `TYPE_MODEL_PATH` tới file đó.
+ConvNeXt vẫn mặc định vì kết quả Swin-T chưa được so sánh trên cùng một tập
+test với model đang dùng.
+
+Nếu checkpoint ConvNeXt mặc định chưa có, tải từ branch `feature/train-cnn-nhut`:
+
+```powershell
+New-Item -ItemType Directory -Force models | Out-Null
+Invoke-WebRequest `
+  -Uri "https://media.githubusercontent.com/media/Dilaptrinh/scientific-research-Medicine-AI/1e1875d5c7b94737b7e3ee56b6ac7be655e8ced7/models/final_model.pt" `
+  -OutFile "models\final_model.pt"
+```
+
+File này bị Git ignore vì kích thước khoảng 111 MB. MobileNet
+`models/mobilenet/pill_mobilenet_embedding.pt` vẫn được dùng riêng cho Image RAG.
+
+#### Chạy thử từng công đoạn bằng terminal
+
+Cài các phần phụ thuộc của pipeline:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[ml,retrieval,text-rag,routing]"
+```
+
+Mở menu tương tác:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py
+```
+
+Hoặc chạy trực tiếp từng bước bằng đường dẫn ảnh máy tính hoặc URL ảnh công khai:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py status
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py yolo --image "https://example.com/medicine.jpg"
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py classify --image "data\pill_dataset\VIEN\example.jpg"
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py image-rag --image "https://example.com/pill-crop.jpg"
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py graph-rag --question "Thuốc A có xung đột với thuốc B không?"
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py text-rag --question "Công dụng và liều dùng của thuốc A?"
+.\.venv\Scripts\python.exe scripts\try_medicine_workflow.py pipeline --image "https://example.com/medicine.jpg" --question "Giúp tôi kiểm tra các thuốc này."
+```
+
+`status` báo model và index nào đang có. `classify` chạy ConvNeXt trên một ảnh
+crop; `pipeline` chạy YOLO rồi phân loại từng crop. Nếu thiếu checkpoint, CLI sẽ
+báo chính xác file cần có.
+Ảnh URL phải là HTTP(S), trỏ tới địa chỉ IP công khai và không vượt quá 10 MB.
+Đường dẫn `example.com` ở lệnh mẫu cần thay bằng URL ảnh thật.
+
+Endpoint cũ `POST /api/v1/rag-chat` vẫn được giữ lại; endpoint này yêu cầu ảnh
+và chạy YOLO → Image RAG → Graph RAG hỗ trợ → Text RAG → Gemini, không chạy
+MobileNet phân lớp/OCR.
 
 Pipeline đầy đủ theo loại vật thể dùng `POST /api/v1/medicine-pipeline`:
 
@@ -562,24 +676,27 @@ Pipeline đầy đủ theo loại vật thể dùng `POST /api/v1/medicine-pipel
      → Graph RAG tổ hợp thuốc → Text RAG từng thuốc
 ```
 
-Pipeline này cần checkpoint CNN 3 lớp tại
-`models/mobilenet/type_classifier.pth` và OCR `rapidocr-onnxruntime`.
-Hai checkpoint MobileNet hiện có không phải model phân loại `hop/vi/vien`,
-nên không được dùng thay thế. Kết quả luôn ghi là dự đoán, không khẳng định.
+Pipeline này cần checkpoint ConvNeXt 3 lớp tại `models/final_model.pt` và OCR
+`rapidocr-onnxruntime`. MobileNet embedding tiếp tục dùng cho Image RAG sau khi
+crop được phân loại là viên. Kết quả luôn ghi là dự đoán, không khẳng định.
 
-Gemini vẫn là thành phần online tùy chọn để diễn đạt câu trả lời. Cấu hình nằm
-trong file `.env` ở thư mục gốc (file này đã được Git bỏ qua), không cần dán biến
-môi trường mỗi lần:
+Web chat cần DeepSeek API key; các endpoint Gemini cũ vẫn dùng Gemini key riêng.
+Cấu hình nằm trong file `.env` ở thư mục gốc (file này đã được Git bỏ qua):
 
 ```text
+DEEPSEEK_API_KEY=điền_key_mới_của_bạn
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_TIMEOUT=60
+DEEPSEEK_MAX_TOKENS=2048
 GEMINI_API_KEY=điền_key_mới_của_bạn
 GEMINI_MODEL=gemini-3.8-flash
 GEMINI_TIMEOUT=120
 YOLO_MODEL_PATH=models/yolo/best.pt
+TYPE_MODEL_PATH=models/final_model.pt
 ```
 
 Có thể tạo từ mẫu bằng cách copy `.env.example` thành `.env`. Không commit file
-`.env` và không đưa API key vào README hoặc source code.
+`.env`, không đưa API key vào README/source code, và không gửi key trong chat.
 
 Chạy hỏi ảnh trong terminal VS Code:
 
@@ -605,24 +722,27 @@ client lưu câu hỏi/trả lời rồi gửi lại ở lượt kế tiếp:
 Mỗi lượt vẫn gửi lại ảnh cùng câu hỏi mới. Gemini sẽ dùng ảnh và lịch sử để
 trả lời tiếp, không lặp cảnh báo dài nếu đã nói ở lượt trước.
 
-`main` chỉ chứa code đã review. Mỗi task làm trên một branch riêng:
+Các branch hiện có trên GitHub:
 
 ```text
 main
-├── feature/data-preparation
-├── feature/yolo
-├── feature/mobilenet-classification
-├── feature/few-shot-rag-img
-└── feature/vlm-answering
+feature/few-shot-rag-img
+feature/graph-neo4j
+feature/rag-text
+feature/train-cnn-nhut
+feature/yolo
+integration/all-features
 ```
 
 Quy ước hiện tại:
 
 - `main`: code đã review và tài liệu/quy ước dùng chung; không code trực tiếp.
-- `feature/yolo`: YOLO detection và crop, không bao gồm MobileNet phân loại.
-- `feature/mobilenet-classification`: MobileNet phân loại `hop`, `vi`, `thuoc`.
+- `feature/yolo`: YOLO detection và crop.
+- `feature/train-cnn-nhut`: ConvNeXt-Tiny classifier cho `HOP`, `VI`, `VIEN`.
 - `feature/few-shot-rag-img`: embedding ảnh viên, FAISS và metadata nguồn.
-- `feature/vlm-answering`: tổng hợp câu trả lời từ ảnh, retrieval và tài liệu.
+- `feature/graph-neo4j`: Graph RAG.
+- `feature/rag-text`: Text RAG.
+- `integration/all-features`: tích hợp các pipeline.
 
 Tên branch dùng chữ thường, dấu gạch ngang và mô tả đúng một task. Không dùng
 chung một branch cho nhiều task không liên quan. Nếu branch cần code từ branch

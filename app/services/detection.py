@@ -31,14 +31,30 @@ class YoloDetector:
 
         object.__setattr__(self, "_model", YOLO(str(self.model_path)))
 
-    def detect(self, image: np.ndarray, image_id: str) -> list[Detection]:
+    def detect(
+        self,
+        image: np.ndarray,
+        image_id: str,
+        crop_directory: Path | None = None,
+        annotated_image_path: Path | None = None,
+    ) -> list[Detection]:
         results = self._model(
             image,
             verbose=False,
             conf=self.confidence_threshold,
         )
         result = results[0]
-        self.crop_directory.mkdir(parents=True, exist_ok=True)
+        output_crop_directory = crop_directory or self.crop_directory
+        output_crop_directory.mkdir(parents=True, exist_ok=True)
+
+        import cv2
+
+        if annotated_image_path is not None:
+            annotated_image_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(annotated_image_path), result.plot()):
+                raise OSError(
+                    f"Could not save YOLO annotation: {annotated_image_path}"
+                )
 
         detections: list[Detection] = []
         for index, box in enumerate(result.boxes):
@@ -48,13 +64,11 @@ class YoloDetector:
             class_id = int(box.cls[0].cpu().item())
             confidence = float(box.conf[0].cpu().item())
             label = str(self._model.names[class_id])
-            crop_path = self.crop_directory / f"{image_id}_crop_{index}.jpg"
+            crop_path = output_crop_directory / f"{image_id}_crop_{index}.jpg"
 
             crop = image[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
             if crop.size == 0:
                 continue
-
-            import cv2
 
             if not cv2.imwrite(str(crop_path), crop):
                 raise OSError(f"Could not save YOLO crop: {crop_path}")

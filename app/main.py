@@ -1,17 +1,57 @@
+import asyncio
+import logging
 import os
-from pathlib import Path
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 from app import config
 from app.api.routes import router
+from app.services.workflow_artifacts import purge_expired_workflow_runs
 from app.web import chat_page
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    project_root = Path(__file__).resolve().parents[1]
+    runs_root = project_root / "data" / "processed" / "workflow_runs"
+
+    async def cleanup_expired_runs() -> None:
+        while True:
+            try:
+                removed = await asyncio.to_thread(
+                    purge_expired_workflow_runs,
+                    runs_root,
+                )
+            except OSError:
+                logger.exception("Could not clean expired workflow outputs.")
+            else:
+                if removed:
+                    logger.info("Removed %s expired workflow run(s).", removed)
+            await asyncio.sleep(60 * 60)
+
+    await asyncio.to_thread(purge_expired_workflow_runs, runs_root)
+    cleanup_task = asyncio.create_task(cleanup_expired_runs())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+
 
 app = FastAPI(
     title="Medicine AI Research API",
     version="0.1.0",
+    lifespan=lifespan,
 )
 app.include_router(router, prefix="/api/v1")
 
