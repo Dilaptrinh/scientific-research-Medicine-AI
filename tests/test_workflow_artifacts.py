@@ -8,6 +8,7 @@ from app.services.workflow_artifacts import (
     clear_workflow_runs,
     purge_expired_workflow_runs,
     previous_image_candidates,
+    previous_image_text_sources,
     resolve_workflow_artifact,
 )
 
@@ -63,6 +64,33 @@ def test_previous_image_candidates_keep_only_matches_over_threshold(tmp_path) ->
     workflow.add_step("yolo", "Object detection", "completed", "Two objects found.")
 
     assert previous_image_candidates(tmp_path, conversation_id) == ["Agi-Neurin"]
+
+
+def test_previous_image_text_sources_returns_canonical_names_and_sources(
+    tmp_path,
+) -> None:
+    conversation_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    workflow = WorkflowRunArtifacts(tmp_path, conversation_id)
+    workflow.write_json(
+        "text_search/results.json",
+        [
+            {
+                "medicine_name": "Vien DauRang Glotadol650 023",
+                "answer": "Glotadol 650 - Chỉ định: giảm đau.",
+                "source": "Tờ hướng dẫn sử dụng Glotadol 650",
+            },
+            {
+                "medicine_name": "Unmatched candidate",
+                "answer": "Không tìm thấy tài liệu phù hợp.",
+                "source": None,
+            },
+        ],
+    )
+    workflow.add_step("yolo", "Object detection", "completed", "One object found.")
+
+    assert previous_image_text_sources(tmp_path, conversation_id) == [
+        ("Glotadol 650", "Tờ hướng dẫn sử dụng Glotadol 650"),
+    ]
 
 
 def test_workflow_artifact_rejects_unlisted_and_traversal_paths(tmp_path) -> None:

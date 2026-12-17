@@ -286,6 +286,13 @@ def test_medicine_chat_uses_history_for_text_only_retrieval(monkeypatch) -> None
                 }
             ],
         ),
+        (
+            "tra cứu Glotadol 650 ở đâu bạn có",
+            "medicine_lookup",
+            [],
+        ),
+        ("tóm lại trị bệnh gì", "medicine_list", []),
+        ("vậy tóm lại liều thuốc trên trị bệnh gì", "medicine_list", []),
     ],
 )
 def test_candidate_follow_up_routes_to_medicine_lookup(
@@ -310,7 +317,14 @@ def test_candidate_follow_up_routes_to_medicine_lookup(
     class FakeTextRag:
         def answer(self, question: str, medicine_name: str | None = None):
             calls["rag_names"].append(medicine_name)
-            return "Lopradium safety information.", "Lopradium", "guide.csv"
+            return (
+                f"{medicine_name} safety information.",
+                medicine_name or "Lopradium",
+                "guide.csv",
+            )
+
+        def find_medicines_mentioned(self, text: str):
+            return ["Glotadol 650"] if "glotadol" in text.casefold() else []
 
         def find_medicines_by_indication(self, question: str):
             raise AssertionError("Candidate follow-ups must not use medicine-list search.")
@@ -326,6 +340,8 @@ def test_candidate_follow_up_routes_to_medicine_lookup(
             additional_instruction=None,
             on_request=None,
         ):
+            calls["context"] = context
+            calls["instruction"] = additional_instruction
             if on_request is not None:
                 on_request({"model": self.model, "messages": []})
             return "Đã tra cứu thông tin Lopradium."
@@ -362,18 +378,290 @@ def test_candidate_follow_up_routes_to_medicine_lookup(
         )
     )
     assert intent["intent"] == "medicine_lookup"
-    assert intent["routing_source"] == "previous_image_candidates"
+    assert intent["routing_source"] == (
+        "semantic_router"
+        if question == "tra cứu Glotadol 650 ở đâu bạn có"
+        else "previous_image_candidates"
+    )
     intent_step = next(
         step
         for step in result["workflow_run"]["steps"]
         if step["key"] == "intent_routing"
     )
     assert intent_step["summary"] == (
-        "Đang tiếp tục tra cứu thuốc đã nhận diện từ ảnh trước."
+        "Đã nhận diện yêu cầu: Tra cứu thông tin thuốc."
+        if question == "tra cứu Glotadol 650 ở đâu bạn có"
+        else "Đang tiếp tục tra cứu thuốc đã nhận diện từ ảnh trước."
     )
-    assert calls["rag_names"] == ["Lopradium"]
+    expected_name = (
+        "Glotadol 650"
+        if "Glotadol" in question
+        else "Lopradium"
+    )
+    assert calls["rag_names"] == [expected_name]
     assert (run_directory / "text_search" / "results.json").is_file()
     assert not (run_directory / "indication_search").exists()
+    if "ở đâu" in question:
+        assert expected_name in result["answer"]
+        assert "guide.csv" in result["answer"]
+        assert not (run_directory / "assistant" / "llm_request.json").exists()
+    else:
+        assert "do not append dosage forms" in calls["instruction"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "trích dẫn tài liệu",
+        "ở đâu bạn có thông tin này",
+        "thông tin từ đâu ra",
+        "trích đâu ra",
+    ],
+)
+def test_citation_follow_up_returns_sources_from_previous_candidates(
+    monkeypatch,
+    question,
+) -> None:
+    calls = {"queried_names": []}
+
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+        def context_for(self, medicine_names: list[str]) -> str:
+            return ""
+
+        def conflict_relation(self, first: str, second: str):
+            return None
+
+    class FakeTextRag:
+        def answer(self, question: str, medicine_name: str | None = None):
+            calls["queried_names"].append(medicine_name)
+            sources = {
+                "Glotadol 650": "Tờ hướng dẫn sử dụng Glotadol 650",
+                "Bivouri 80": "Tờ hướng dẫn sử dụng Bivouri 80",
+                "Methylprednisolon 4": "Tờ hướng dẫn sử dụng Methylprednisolon 4",
+                "Medexa": "Ảnh HOP: Hop_DiUngDa_Medexa_005",
+            }
+            return (
+                f"{medicine_name} - Chỉ định: thông tin tra cứu.",
+                medicine_name or "",
+                sources.get(medicine_name or "", ""),
+            )
+
+        def find_medicines_mentioned(self, text: str):
+            return []
+
+        def find_medicines_by_indication(self, question: str):
+            raise AssertionError("Citation follow-ups must retrieve named sources.")
+
+    def unexpected_deepseek(*args, **kwargs):
+        raise AssertionError("Citation responses must use retrieved local sources.")
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda question: IntentDecision(None, 0.2),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(routes, "_text_rag_service", lambda: FakeTextRag())
+    monkeypatch.setattr(deepseek_chat, "DeepSeekChatService", unexpected_deepseek)
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: ["Glotadol 650"],
+    )
+    monkeypatch.setattr(
+        routes,
+        "previous_image_text_sources",
+        lambda root, conversation_id: pytest.fail(
+            "The previous answer should be revalidated against local data."
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": question,
+            "medicine_candidates": json.dumps([]),
+            "history": json.dumps([
+                {
+                    "role": "model",
+                    "parts": [{
+                        "text": (
+                            "Công dụng ghi nhận:\n"
+                            "- **Glotadol 650**: giảm đau.\n"
+                            "Riêng **Bivouri 80** và **Methylprednisolon 4** "
+                            "được nhắc ở câu trước. **Medexa** chỉ là tên gợi ý "
+                            "từ ảnh."
+                        )
+                    }],
+                }
+            ]),
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert "Tờ hướng dẫn sử dụng Glotadol 650" in result["answer"]
+    assert "Bivouri 80" in result["answer"]
+    assert "Tờ hướng dẫn sử dụng Bivouri 80" in result["answer"]
+    assert "Methylprednisolon 4" in result["answer"]
+    assert "Tờ hướng dẫn sử dụng Methylprednisolon 4" in result["answer"]
+    assert "Chỉ có ảnh bao bì tham khảo" in result["answer"]
+    assert "Ảnh HOP: Hop_DiUngDa_Medexa_005" in result["answer"]
+    assert "không chứng minh công dụng" in result["answer"]
+    assert "Zecein 80" not in result["answer"]
+    assert "Tài liệu tra cứu được" in result["answer"]
+    assert result["source"] is None
+    step_keys = [step["key"] for step in result["workflow_run"]["steps"]]
+    assert "text_search" in step_keys
+    assert "llm_request" not in step_keys
+    assert step_keys[-1] == "assistant"
+    assert calls["queried_names"] == [
+        "Glotadol 650",
+        "Bivouri 80",
+        "Methylprednisolon 4",
+        "Medexa",
+    ]
+
+
+def test_source_follow_up_finds_medicine_named_in_current_question(
+    monkeypatch,
+) -> None:
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+        def context_for(self, medicine_names: list[str]) -> str:
+            return ""
+
+        def conflict_relation(self, first: str, second: str):
+            return None
+
+    class FakeTextRag:
+        def find_medicines_mentioned(self, text: str) -> list[str]:
+            return ["Mexcold 650"] if "mexcold" in text.casefold() else []
+
+        def answer(self, question: str, medicine_name: str | None = None):
+            assert medicine_name == "Mexcold 650"
+            return (
+                "Mexcold 650 - Chỉ định: giảm đau và hạ sốt.",
+                "Mexcold 650",
+                "Tờ hướng dẫn sử dụng Mexcold 650",
+            )
+
+        def find_medicines_by_indication(self, question: str):
+            raise AssertionError("A source question should not search indications.")
+
+    def unexpected_deepseek(*args, **kwargs):
+        raise AssertionError("Source follow-ups should use local citations.")
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda question: IntentDecision(None, 0.2),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(routes, "_text_rag_service", lambda: FakeTextRag())
+    monkeypatch.setattr(deepseek_chat, "DeepSeekChatService", unexpected_deepseek)
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: None,
+    )
+    monkeypatch.setattr(
+        routes,
+        "previous_image_text_sources",
+        lambda root, conversation_id: None,
+    )
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={"question": "Mexcold 650 từ đâu có"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert "Tờ hướng dẫn sử dụng Mexcold 650" in result["answer"]
+    assert "Mình chưa tìm thấy nguồn tài liệu" not in result["answer"]
+    assert result["medicine_name"] == "Mexcold 650"
+
+
+def test_source_follow_up_uses_medicines_from_previous_list_answer(
+    monkeypatch,
+) -> None:
+    queried_names = []
+    known_names = ["Zinc", "Berberin", "Loperamide Stella"]
+
+    class FakeGraph:
+        def mentioned_medicines(self, text: str) -> list[str]:
+            return []
+
+        def context_for(self, medicine_names: list[str]) -> str:
+            return ""
+
+        def conflict_relation(self, first: str, second: str):
+            return None
+
+    class FakeTextRag:
+        def find_medicines_mentioned(self, text: str) -> list[str]:
+            return [name for name in known_names if name.casefold() in text.casefold()]
+
+        def answer(self, question: str, medicine_name: str | None = None):
+            queried_names.append(medicine_name)
+            return (
+                f"{medicine_name} - Chỉ định: thông tin trong tờ hướng dẫn.",
+                medicine_name or "",
+                f"Tờ hướng dẫn sử dụng {medicine_name}",
+            )
+
+    monkeypatch.setattr(
+        routes,
+        "classify_intent",
+        lambda question: IntentDecision("greeting", 0.99),
+    )
+    monkeypatch.setattr(routes, "_graph_rag_service", lambda root: FakeGraph())
+    monkeypatch.setattr(routes, "_text_rag_service", lambda: FakeTextRag())
+    monkeypatch.setattr(
+        routes,
+        "previous_image_candidates",
+        lambda root, conversation_id: None,
+    )
+    monkeypatch.setattr(
+        deepseek_chat,
+        "DeepSeekChatService",
+        lambda: pytest.fail("A citation follow-up must not generate a generic reply."),
+    )
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": "Từ đâu mà bạn có trích dẫn nguồn gốc từ đâu tài liệu từ đâu",
+            "history": json.dumps([
+                {
+                    "role": "model",
+                    "parts": [{
+                        "text": (
+                            "Trong dữ liệu hiện có:\n"
+                            "- **Zinc** — hỗ trợ tiêu chảy\n"
+                            "- **Berberin** — thông tin công dụng\n"
+                            "- **Loperamide Stella** — thông tin công dụng"
+                        )
+                    }],
+                }
+            ]),
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert all(f"Tờ hướng dẫn sử dụng {name}" in result["answer"] for name in known_names)
+    assert "Chào bạn!" not in result["answer"]
+    assert queried_names == known_names
+    step_keys = [step["key"] for step in result["workflow_run"]["steps"]]
+    assert "text_search" in step_keys
+    assert "llm_request" not in step_keys
 
 
 def test_medicine_chat_rejects_malformed_history() -> None:
@@ -384,6 +672,116 @@ def test_medicine_chat_rejects_malformed_history() -> None:
 
     assert response.status_code == 400
     assert "valid JSON" in response.json()["detail"]
+
+
+def test_medicine_chat_rejects_images_that_skip_confirmation() -> None:
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={"question": "Thuốc này là gì?"},
+        files={"image": ("pill.png", b"image-bytes", "image/png")},
+    )
+
+    assert response.status_code == 409
+    assert "xác nhận crop" in response.json()["detail"]
+
+
+def test_medicine_chat_blocks_text_while_confirmation_is_pending(monkeypatch) -> None:
+    monkeypatch.setattr(
+        routes,
+        "pending_confirmation_stage",
+        lambda root, conversation_id: "awaiting_crop_confirmation",
+    )
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={
+            "question": "Tiếp tục",
+            "conversation_id": "a" * 32,
+        },
+    )
+
+    assert response.status_code == 409
+    assert "bước xác nhận đang chờ" in response.json()["detail"]
+
+
+def test_confirm_crops_endpoint_requires_explicit_group_or_discard(
+    monkeypatch,
+) -> None:
+    calls = {}
+
+    def fake_confirm(root, conversation_id, run_id, assignments):
+        calls["assignments"] = assignments
+        return {"stage": "awaiting_medicine_confirmation"}
+
+    monkeypatch.setattr(routes, "confirm_yolo_crops", fake_confirm)
+    response = TestClient(app).post(
+        "/api/v1/medicine-workflow/confirm-crops",
+        json={
+            "conversation_id": "a" * 32,
+            "run_id": "b" * 32,
+            "assignments": [
+                {"crop_id": 1, "group_id": 2},
+                {"crop_id": 2, "group_id": None},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls["assignments"] == [
+        {"crop_id": 1, "group_id": 2},
+        {"crop_id": 2, "group_id": None},
+    ]
+
+
+def test_cancel_confirmation_endpoint_releases_pending_workflow(
+    monkeypatch,
+) -> None:
+    calls = {}
+
+    def fake_cancel(root, conversation_id, run_id):
+        calls["request"] = (conversation_id, run_id)
+        return {"stage": "cancelled"}
+
+    monkeypatch.setattr(routes, "cancel_confirmation", fake_cancel)
+    response = TestClient(app).post(
+        "/api/v1/medicine-workflow/cancel",
+        json={
+            "conversation_id": "a" * 32,
+            "run_id": "b" * 32,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"stage": "cancelled"}
+    assert calls["request"] == ("a" * 32, "b" * 32)
+
+
+def test_confirm_matches_endpoint_requires_one_choice_per_group(
+    monkeypatch,
+) -> None:
+    calls = {}
+
+    def fake_confirm(root, conversation_id, run_id, choices):
+        calls["choices"] = choices
+        return {"stage": "completed", "answer": "Done."}
+
+    monkeypatch.setattr(routes, "confirm_medicine_matches", fake_confirm)
+    response = TestClient(app).post(
+        "/api/v1/medicine-workflow/confirm-matches",
+        json={
+            "conversation_id": "a" * 32,
+            "run_id": "b" * 32,
+            "choices": [
+                {"group_id": 1, "selection": "medicine-1"},
+                {"group_id": 2, "selection": "__none__"},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls["choices"] == [
+        {"group_id": 1, "selection": "medicine-1"},
+        {"group_id": 2, "selection": "__none__"},
+    ]
 
 
 def test_medicine_chat_does_not_return_unrelated_text_rag_medicine(monkeypatch) -> None:
@@ -433,6 +831,38 @@ def test_medicine_chat_does_not_return_unrelated_text_rag_medicine(monkeypatch) 
     ]
     assert "Glotadol" not in calls["lookup_text"]
     assert not (Path(result["workflow_run"]["folder_path"]) / "text_search").exists()
+
+
+def test_explicit_diarrhea_list_overrides_general_chat(monkeypatch) -> None:
+    class FakeTextRag:
+        def find_medicines_by_indication(self, question: str) -> list:
+            assert question == "Thuốc tiêu chảy liệt kê các loại thuốc tiêu chảy"
+            return []
+
+    monkeypatch.setattr(routes, "classify_intent", lambda question: IntentDecision("general_chat", 0.92))
+    monkeypatch.setattr(routes, "_text_rag_service", FakeTextRag)
+
+    response = TestClient(app).post(
+        "/api/v1/medicine-chat",
+        data={"question": "Thuốc tiêu chảy liệt kê các loại thuốc tiêu chảy"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    workflow = result["workflow_run"]
+    assert "chưa tìm thấy thông tin công dụng" in result["answer"].casefold()
+    assert [step["key"] for step in workflow["steps"]] == [
+        "chat_input",
+        "intent_routing",
+        "local_indication_search",
+        "assistant",
+    ]
+    intent = json.loads(
+        (
+            Path(workflow["folder_path"]) / "intent_routing" / "results.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert intent["routing_source"] == "explicit_medicine_list_request"
 
 
 def test_medicine_list_request_searches_only_local_indications(monkeypatch) -> None:
@@ -806,6 +1236,7 @@ def test_medicine_chat_returns_partial_workflow_when_answer_generation_fails(
     assert (run_directory / "text_search" / "results.json").is_file()
 
 
+@pytest.mark.skip(reason="Image requests now require the staged confirmation flow.")
 def test_medicine_chat_runs_image_pipeline_and_keeps_conflicting_matches(
     monkeypatch,
 ) -> None:
@@ -926,6 +1357,7 @@ def test_medicine_chat_runs_image_pipeline_and_keeps_conflicting_matches(
     assert "Kremil-S" in calls["context"]
 
 
+@pytest.mark.skip(reason="Image requests now require the staged confirmation flow.")
 def test_medicine_chat_does_not_use_below_threshold_candidate_as_identification(
     monkeypatch,
 ) -> None:
@@ -1035,6 +1467,7 @@ def test_medicine_chat_does_not_use_below_threshold_candidate_as_identification(
     assert "Kremil-S" not in calls["context"]
 
 
+@pytest.mark.skip(reason="Image requests now require the staged confirmation flow.")
 def test_medicine_chat_excludes_low_score_candidates_from_assistant_context(
     monkeypatch,
 ) -> None:

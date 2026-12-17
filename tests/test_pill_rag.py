@@ -10,10 +10,14 @@ from app.services.pill_rag import (
 from app.services.retrieval import PillMatch, PillReference
 
 
-def match(medicine_id: str, similarity: float) -> PillMatch:
+def match(
+    medicine_id: str,
+    similarity: float,
+    image_path: str | None = None,
+) -> PillMatch:
     return PillMatch(
         reference=PillReference(
-            image_path=f"{medicine_id}/sample.jpg",
+            image_path=image_path or f"{medicine_id}/sample.jpg",
             medicine_id=medicine_id,
             medicine_name=medicine_id.replace("_", " "),
         ),
@@ -23,7 +27,11 @@ def match(medicine_id: str, similarity: float) -> PillMatch:
 
 def test_group_matches_deduplicates_medicines_and_applies_threshold() -> None:
     result = group_matches(
-        [match("medicine_a", 0.80), match("medicine_a", 0.92), match("medicine_b", 0.88)],
+        [
+            match("medicine_a", 0.80, "medicine_a/sample-1.jpg"),
+            match("medicine_a", 0.92, "medicine_a/sample-2.jpg"),
+            match("medicine_b", 0.88),
+        ],
         top_k=2,
         similarity_threshold=0.90,
     )
@@ -35,6 +43,10 @@ def test_group_matches_deduplicates_medicines_and_applies_threshold() -> None:
     ]
     assert result.candidates[0].matched_image_count == 2
     assert result.candidates[0].similarity == pytest.approx(0.92)
+    assert result.candidates[0].matched_image_paths == (
+        "medicine_a/sample-2.jpg",
+        "medicine_a/sample-1.jpg",
+    )
 
 
 def test_group_matches_returns_unknown_below_threshold() -> None:

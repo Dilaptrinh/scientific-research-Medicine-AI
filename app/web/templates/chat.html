@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hệ thống AI nhận dạng thuốc thông minh hỗ trợ tra cứu thông tin dược phẩm từ hình ảnh</title>
+  <!-- CHAT_STYLES -->
+</head>
+<body>
+<main class="app">
+  <section class="workspace">
+    <header class="topbar">
+      <div class="mobile-brand">
+        <div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none">
+          <g transform="rotate(-42 11 13)">
+            <rect x="6.5" y="4.5" width="9" height="17" rx="4.5" fill="currentColor"/>
+            <path d="M6.8 13h8.4" stroke="var(--lime)" stroke-width="1.6"/>
+          </g>
+          <path d="M18.5 4.5v4m-2-2h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg></div>
+        <div><span>Nhận dạng thuốc</span><small>Tra cứu thông tin dược phẩm từ hình ảnh</small></div>
+      </div>
+      <span class="topbar-label">Không gian tra cứu</span>
+      <div class="topbar-actions">
+        <div id="status" class="status"><i></i><span>Đang kiểm tra...</span></div>
+        <button id="clear" class="icon" title="Cuộc trò chuyện mới" aria-label="Cuộc trò chuyện mới">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+    <div id="chat">
+      <div class="welcome">
+        <div class="welcome-copy">
+          <p class="eyebrow">Đề tài nghiên cứu khoa học của sinh viên</p>
+          <h2>Hệ thống AI nhận dạng thuốc thông minh</h2>
+          <p>Hỗ trợ tra cứu thông tin dược phẩm từ hình ảnh. Bạn có thể hỏi bằng tin nhắn hoặc gửi ảnh thuốc để bắt đầu.</p>
+          <p class="prompt-label">Bạn có thể hỏi</p>
+          <div class="prompt-list">
+            <button class="prompt-chip" type="button" data-prompt="Thuốc này dùng để làm gì?">Thuốc này dùng để làm gì?</button>
+            <button class="prompt-chip" type="button" data-prompt="Tôi nên lưu ý gì khi sử dụng thuốc này?">Cần lưu ý gì khi dùng?</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <div id="attachment" class="attachment">
+          <img id="preview" alt="">
+          <span id="filename"></span>
+          <button id="remove" title="Bỏ ảnh" aria-label="Bỏ ảnh">×</button>
+        </div>
+        <p id="voice-status" class="voice-status" role="status" aria-live="polite" hidden></p>
+        <div class="row">
+          <label class="icon" title="Chọn ảnh" aria-label="Chọn ảnh">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor"
+              stroke-width="1.8" stroke-linecap="round"/></svg>
+            <input id="image" type="file" accept="image/*" hidden>
+          </label>
+          <button id="voice" class="icon" type="button" title="Nhập câu hỏi bằng giọng nói"
+            aria-label="Bắt đầu ghi âm">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="12" rx="3" stroke="currentColor" stroke-width="1.7"/>
+              <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-4 0h8" stroke="currentColor"
+                stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <textarea id="question" rows="1" placeholder="Nhập câu hỏi về thuốc..." autocomplete="off"
+            aria-label="Câu hỏi về thuốc"></textarea>
+          <button id="send" title="Gửi" aria-label="Gửi câu hỏi">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m4 5 16 7-16 7 3-7-3-7Z"
+              stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M7 12h13"
+              stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+          <div class="microphone-picker">
+            <label for="microphone-select">Micro</label>
+            <select id="microphone-select" aria-label="Chọn micro">
+              <option value="">Micro mặc định</option>
+            </select>
+            <button id="find-microphones" type="button" title="Tìm micro" aria-label="Tìm micro">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="10.8" cy="10.8" r="6.3" stroke="currentColor" stroke-width="1.7"/>
+                <path d="m15.5 15.5 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <span id="microphone-status" class="sr-only" role="status" aria-live="polite"></span>
+          </div>
+      </div>
+      <div class="hint">Thông tin chỉ mang tính tham khảo. Hãy hỏi nhân viên y tế nếu cần tư vấn.</div>
+    </div>
+  </section>
+</main>
+<div id="confirmation-backdrop" class="confirmation-backdrop" hidden>
+  <section
+    id="confirmation-dialog"
+    class="confirmation-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="confirmation-title"
+    aria-describedby="confirmation-instructions"
+    tabindex="-1"
+  >
+    <header class="confirmation-modal-header">
+      <div>
+        <p class="confirmation-modal-eyebrow">Xác nhận thông tin ảnh</p>
+        <h2 id="confirmation-title">Xác nhận ảnh thuốc</h2>
+      </div>
+      <span id="confirmation-step" class="confirmation-modal-step">Bước 1/2</span>
+    </header>
+    <div id="confirmation-panel" class="confirmation-panel">
+      <p id="confirmation-instructions"></p>
+    </div>
+    <footer id="confirmation-footer" class="confirmation-modal-footer"></footer>
+  </section>
+</div>
+<div id="workflow-backdrop" class="confirmation-backdrop" hidden>
+  <section
+    id="workflow-dialog"
+    class="confirmation-modal workflow-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="workflow-title"
+    tabindex="-1"
+  >
+    <header class="confirmation-modal-header">
+      <div>
+        <p class="confirmation-modal-eyebrow">Thông tin tra cứu</p>
+        <h2 id="workflow-title">Các bước tra cứu</h2>
+      </div>
+      <button id="workflow-close" class="confirmation-exit" type="button" aria-label="Đóng">Đóng</button>
+    </header>
+    <div id="workflow-panel" class="workflow-panel" aria-live="polite"></div>
+    <footer class="confirmation-modal-footer">
+      <button id="workflow-done" class="confirmation-exit" type="button">Đóng</button>
+    </footer>
+  </section>
+</div>
+
+<!-- CHAT_SCRIPT -->
+</body></html>

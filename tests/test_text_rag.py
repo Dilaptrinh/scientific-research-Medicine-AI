@@ -66,6 +66,48 @@ def test_text_rag_can_use_image_candidate_name() -> None:
     assert "Chỉ định" in answer
 
 
+def test_text_rag_uses_indication_for_medicine_usage_question() -> None:
+    chunks = [
+        TextChunk(
+            "Glomoti-M",
+            "Bao bì",
+            "Ảnh hộp mẫu nền trắng và phần dưới xanh lá.",
+            "Ảnh hộp",
+        ),
+        TextChunk(
+            "Glomoti-M",
+            "Lưu ý",
+            "Dùng liều thấp nhất; không dùng cho bệnh nhân tim mạch.",
+            "Tờ hướng dẫn",
+        ),
+        TextChunk(
+            "Glomoti-M",
+            "Chỉ định",
+            "Giảm triệu chứng rối loạn tiêu hóa, buồn nôn, nôn, đầy bụng.",
+            "Tờ hướng dẫn",
+        ),
+    ]
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    for question in (
+        "trị bệnh gì",
+        "Glomoti-M dùng để điều trị bệnh gì?",
+        "thuốc này có tác dụng gì?",
+    ):
+        answer, medicine_name, _ = rag.answer(
+            question,
+            medicine_name="Glomoti-M",
+        )
+
+        assert medicine_name == "Glomoti-M"
+        assert "Chỉ định" in answer
+        assert "buồn nôn" in answer
+        assert "Bao bì" not in answer
+        assert "Lưu ý" not in answer
+
+
 def test_text_rag_retrieves_packaging_description_for_image_candidate() -> None:
     chunks = [
         TextChunk(
@@ -97,6 +139,82 @@ def test_text_rag_retrieves_packaging_description_for_image_candidate() -> None:
     assert "Bao bì" in answer
     assert "xanh dương" in answer
     assert source == "Ảnh HOP"
+
+
+def test_text_rag_source_question_prefers_indication_and_source() -> None:
+    chunks = [
+        TextChunk(
+            "Glotadol 650",
+            "Bao bì",
+            "Ảnh hộp mẫu có nền đỏ tím sẫm, tên Glotadol và hàm lượng màu trắng.",
+            "Ảnh HOP",
+        ),
+        TextChunk(
+            "Glotadol 650",
+            "Chỉ định",
+            "Giảm đau và hạ sốt trong đau đầu, đau răng, đau khớp, cảm cúm.",
+            "Tờ hướng dẫn sử dụng Thuốc Glotadol 650 Abbott",
+        ),
+    ]
+    index = TextFaissIndex(3)
+    index.add(
+        np.asarray([[0, 1, 0], [1, 0, 0]], dtype=np.float32),
+        chunks,
+    )
+    rag = TextRagService(FakeEmbedder(), index)
+
+    for question in (
+        "tra cứu Glotadol 650 ở đâu bạn có",
+        "Glotadol 650 từ đâu có",
+    ):
+        answer, medicine_name, source = rag.answer(
+            question,
+            medicine_name="Glotadol 650",
+        )
+
+        assert medicine_name == "Glotadol 650"
+        assert "Chỉ định" in answer
+        assert "Giảm đau và hạ sốt" in answer
+        assert source == "Tờ hướng dẫn sử dụng Thuốc Glotadol 650 Abbott"
+
+
+def test_text_rag_finds_full_medicine_names_in_source_questions() -> None:
+    chunks = [
+        TextChunk("Gestimed 20", "Chỉ định", "Treats ulcers.", "Leaflet"),
+        TextChunk("Mexcold 650", "Chỉ định", "Relieves pain.", "Leaflet"),
+    ]
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    assert rag.find_medicines_mentioned("Gestimed 20 từ đâu có") == [
+        "Gestimed 20"
+    ]
+    assert rag.find_medicines_mentioned("Mexcold650 trích tài liệu từ đâu") == [
+        "Mexcold 650"
+    ]
+
+
+def test_text_rag_has_citations_for_bivouri_and_exopadin() -> None:
+    chunks = chunks_from_csv(Path("docs/rag-text/thuoc_48.csv"))
+    chunks += chunks_from_csv(Path("docs/rag-text/bao_bi_hop.csv"))
+    index = TextFaissIndex(3)
+    index.add(np.ones((len(chunks), 3), dtype=np.float32), chunks)
+    rag = TextRagService(FakeEmbedder(), index)
+
+    expected_sources = {
+        "Bivouri 80": "Tờ hướng dẫn sử dụng Thuốc Bivouri 80 Febuxostat",
+        "Exopadin": "Tờ hướng dẫn sử dụng Viên nén Exopadin 60mg",
+    }
+    for medicine_name, expected_source in expected_sources.items():
+        answer, matched_name, source = rag.answer(
+            "trích dẫn tài liệu",
+            medicine_name=medicine_name,
+        )
+
+        assert matched_name == medicine_name
+        assert "Chỉ định" in answer
+        assert source == expected_source
 
 
 def test_text_rag_safety_query_returns_safety_sections_not_packaging() -> None:

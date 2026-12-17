@@ -35,6 +35,7 @@ class RagCandidate:
     matched_image_count: int
     source_document_ids: tuple[str, ...]
     knowledge: MedicineKnowledge | None
+    matched_image_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,16 @@ def group_matches(
                 knowledge=knowledge_store.get(medicine_id)
                 if knowledge_store
                 else None,
+                matched_image_paths=tuple(
+                    dict.fromkeys(
+                        match.reference.image_path
+                        for match in sorted(
+                            medicine_matches,
+                            key=lambda item: item.similarity,
+                            reverse=True,
+                        )
+                    )
+                ),
             )
         )
 

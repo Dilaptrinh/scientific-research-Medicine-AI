@@ -156,10 +156,10 @@ def clear_workflow_runs(project_root: Path) -> int:
         return _clear_managed_workflow_runs(runs_root)
 
 
-def previous_image_candidates(
+def _latest_image_run_directory(
     project_root: Path,
     conversation_id: str,
-) -> list[str] | None:
+) -> Path | None:
     if not _RUN_ID_PATTERN.fullmatch(conversation_id):
         return None
     runs_root = _runs_root(project_root)
@@ -194,32 +194,75 @@ def previous_image_candidates(
 
     if not image_runs:
         return None
-    _, latest_run = max(image_runs, key=lambda item: item[0])
+    return max(image_runs, key=lambda item: item[0])[1]
 
-    def read_run_json(relative_path: str) -> Any:
-        candidate = latest_run / relative_path
-        if candidate.is_symlink():
-            return None
-        try:
-            target = candidate.resolve()
-            if (
-                not _is_relative_to(target, latest_run.resolve())
-                or target.is_symlink()
-                or not target.is_file()
-            ):
-                return None
-            return json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            return None
 
-    relations = read_run_json("medicine_relations/results.json")
+def _read_run_json(run_directory: Path, relative_path: str) -> Any:
+    candidate = run_directory / relative_path
+    if candidate.is_symlink():
+        return None
+    try:
+        target = candidate.resolve()
+        if (
+            not _is_relative_to(target, run_directory.resolve())
+            or target.is_symlink()
+            or not target.is_file()
+        ):
+            return None
+        return json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def previous_image_text_sources(
+    project_root: Path,
+    conversation_id: str,
+) -> list[tuple[str, str]] | None:
+    latest_run = _latest_image_run_directory(project_root, conversation_id)
+    if latest_run is None:
+        return None
+    results = _read_run_json(latest_run, "text_search/results.json")
+    if not isinstance(results, list):
+        return None
+
+    sources = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        medicine_name = result.get("medicine_name")
+        source = result.get("source")
+        answer = result.get("answer")
+        if (
+            not isinstance(medicine_name, str)
+            or not isinstance(source, str)
+            or not source.strip()
+        ):
+            continue
+        display_name = medicine_name
+        if isinstance(answer, str) and answer:
+            answer_name = answer.splitlines()[0].partition(" - ")[0].strip()
+            if answer_name:
+                display_name = answer_name
+        sources.append((display_name, source.strip()))
+    return sources
+
+
+def previous_image_candidates(
+    project_root: Path,
+    conversation_id: str,
+) -> list[str] | None:
+    latest_run = _latest_image_run_directory(project_root, conversation_id)
+    if latest_run is None:
+        return None
+
+    relations = _read_run_json(latest_run, "medicine_relations/results.json")
     if not isinstance(relations, dict):
         return []
     combinations = relations.get("candidate_combinations")
     if not isinstance(combinations, list) or not combinations:
         return []
 
-    mobile_results_value = read_run_json("mobilenet/results.json")
+    mobile_results_value = _read_run_json(latest_run, "mobilenet/results.json")
     scored_names: set[str] = set()
     eligible_names: set[str] = set()
     if isinstance(mobile_results_value, list):
@@ -297,6 +340,35 @@ class WorkflowRunArtifacts:
         self.expires_at = self.created_at + timedelta(days=WORKFLOW_RETENTION_DAYS)
         self._steps: list[dict[str, Any]] = []
         self._write_manifest()
+
+    @classmethod
+    def resume(
+        cls,
+        project_root: Path,
+        conversation_id: str,
+        run_id: str,
+    ) -> "WorkflowRunArtifacts":
+        state_path = resolve_workflow_artifact(
+            project_root,
+            conversation_id,
+            run_id,
+            "confirmation/state.json",
+        )
+        run_directory = state_path.parent.parent
+        manifest = _run_manifest(run_directory, conversation_id)
+        if manifest is None:
+            raise FileNotFoundError("Workflow run was not found.")
+
+        instance = cls.__new__(cls)
+        instance._runs_root = _runs_root(project_root)
+        instance.conversation_id = conversation_id
+        instance.conversation_directory = run_directory.parent
+        instance.run_id = run_id
+        instance.run_directory = run_directory
+        instance.created_at = datetime.fromisoformat(manifest["created_at"])
+        instance.expires_at = datetime.fromisoformat(manifest["expires_at"])
+        instance._steps = list(manifest.get("steps", []))
+        return instance
 
     def _target_path(self, relative_path: str) -> Path:
         relative = Path(relative_path)

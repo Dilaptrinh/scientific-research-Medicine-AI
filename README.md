@@ -25,7 +25,7 @@ git clone https://github.com/Dilaptrinh/scientific-research-Medicine-AI.git
 cd scientific-research-Medicine-AI
 git lfs pull
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[ml,retrieval,text-rag,routing]"
+.\.venv\Scripts\python.exe -m pip install -e ".[ml,retrieval,text-rag,routing,speech-to-text]"
 Copy-Item .env.example .env
 ```
 
@@ -38,6 +38,18 @@ Copy-Item .env.example .env
 
 Mở <http://127.0.0.1:8000/>. Các model runtime đã có trong repo; chỉ cần tự cấp
 DeepSeek API key. Không commit file `.env`.
+
+### Nhập câu hỏi bằng giọng nói
+
+Chọn nút micro trong khung chat, nói câu hỏi rồi nhấn micro lần nữa để dừng.
+Nội dung nhận dạng sẽ được điền vào ô chat để bạn xem và sửa trước khi gửi.
+Nếu có nhiều micro, bấm biểu tượng tìm cạnh danh sách micro, cho phép trình
+duyệt truy cập micro, rồi chọn thiết bị muốn dùng.
+Lần đầu dùng, ứng dụng cần kết nối mạng để tải model Gipformer 1.5; các lần
+nhận dạng được chạy trên máy đang mở ứng dụng; bản ghi âm không gửi đến dịch vụ
+bên ngoài. [Gipformer 1.5](https://huggingface.co/g-group-ai-lab/gipformer1.5-68M-rnnt)
+được phát hành theo giấy phép [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/),
+chỉ cho phép sử dụng phi thương mại.
 
 ## 3. Chạy và kiểm tra skeleton
 

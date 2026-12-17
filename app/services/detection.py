@@ -11,7 +11,7 @@ class YoloDetector:
     """YOLO adapter that converts model results into project schemas."""
 
     model_path: Path
-    confidence_threshold: float = 0.25
+    confidence_threshold: float = 0.1
     crop_directory: Path = Path("data/processed")
 
     def __post_init__(self) -> None:

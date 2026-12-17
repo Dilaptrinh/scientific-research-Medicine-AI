@@ -72,6 +72,33 @@ class FullRagResponse(TextRagResponse):
     workflow_run: WorkflowRunResponse | None = None
 
 
+class CropGroupAssignment(BaseModel):
+    crop_id: int = Field(ge=1)
+    group_id: int | None = Field(ge=1)
+
+
+class ConfirmCropsRequest(BaseModel):
+    conversation_id: str
+    run_id: str
+    assignments: list[CropGroupAssignment]
+
+
+class CancelConfirmationRequest(BaseModel):
+    conversation_id: str
+    run_id: str
+
+
+class MedicineMatchChoice(BaseModel):
+    group_id: int = Field(ge=1)
+    selection: str | None
+
+
+class ConfirmMedicineMatchesRequest(BaseModel):
+    conversation_id: str
+    run_id: str
+    choices: list[MedicineMatchChoice]
+
+
 class GeminiVisionResponse(BaseModel):
     answer: str
     model: str

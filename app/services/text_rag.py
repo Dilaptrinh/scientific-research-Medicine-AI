@@ -104,6 +104,17 @@ _SAFETY_QUERY_TERMS = (
     "tac dung phu",
 )
 _SAFETY_SECTIONS = {"Chống chỉ định", "Lưu ý", "Tác dụng phụ"}
+_INDICATION_QUERY_TERMS = (
+    "cong dung",
+    "chi dinh",
+    "dieu tri",
+    "tac dung",
+    "tri benh",
+    "chua benh",
+    "benh gi",
+    "lam gi",
+)
+_SOURCE_QUERY_TERMS = ("trich dan", "tai lieu", "nguon", "o dau", "tu dau")
 
 
 class TextEmbeddingModel:
@@ -235,6 +246,9 @@ class TextRagService:
         if not matches:
             return "Không tìm thấy tài liệu phù hợp.", medicine_name or "", ""
         normalized_question = _normalize_medicine_name(question)
+        source_query = bool(medicine_name) and any(
+            term in normalized_question for term in _SOURCE_QUERY_TERMS
+        )
         if medicine_name and any(
             term in normalized_question for term in _SAFETY_QUERY_TERMS
         ):
@@ -245,6 +259,24 @@ class TextRagService:
             ]
             if safety_matches:
                 matches = safety_matches
+        elif medicine_name and any(
+            term in normalized_question for term in _INDICATION_QUERY_TERMS
+        ):
+            indication_matches = [
+                (chunk, score)
+                for chunk, score in matches
+                if chunk.section == "Chỉ định"
+            ]
+            if indication_matches:
+                matches = indication_matches
+        elif source_query:
+            sourced_matches = [
+                (chunk, score)
+                for chunk, score in matches
+                if chunk.source.strip()
+            ]
+            if sourced_matches:
+                matches = sourced_matches
         query_terms = _question_terms(question)
         meaningful_terms = query_terms - {
             "có", "của", "cho", "để", "dùng", "gì", "là", "nào",
@@ -256,26 +288,34 @@ class TextRagService:
             if meaningful_terms
             & set(re.findall(r"[^\W_]+", item[0].text.casefold(), flags=re.UNICODE))
         ]
-        if lexical_matches:
+        if lexical_matches and not source_query:
             matches = lexical_matches
-        matches.sort(
-            key=lambda item: (
-                item[1]
-                + 0.2
-                * len(
-                    query_terms
-                    & set(
-                        re.findall(
-                            r"[^\W_]+",
-                            item[0].text.casefold(),
-                            flags=re.UNICODE,
+        if source_query:
+            matches.sort(
+                key=lambda item: (
+                    item[0].section != "Chỉ định",
+                    -item[1],
+                )
+            )
+        else:
+            matches.sort(
+                key=lambda item: (
+                    item[1]
+                    + 0.2
+                    * len(
+                        query_terms
+                        & set(
+                            re.findall(
+                                r"[^\W_]+",
+                                item[0].text.casefold(),
+                                flags=re.UNICODE,
+                            )
                         )
-                    )
+                    ),
+                    item[1],
                 ),
-                item[1],
-            ),
-            reverse=True,
-        )
+                reverse=True,
+            )
         matches = matches[: self._ANSWER_TOP_K]
         context = "\n".join(
             f"{chunk.medicine_name} - {chunk.section}: {chunk.text}"
@@ -322,6 +362,40 @@ class TextRagService:
                 matches.append(chunk.medicine_name)
                 seen_medicines.add(medicine_key)
         return matches
+
+    def find_medicines_mentioned(self, text: str) -> list[str]:
+        normalized_text = _normalize_medicine_name(text)
+        compact_text = normalized_text.replace(" ", "")
+        matched_names = {}
+        for chunk in self._index._chunks:
+            normalized_name = _normalize_medicine_name(chunk.medicine_name)
+            compact_name = normalized_name.replace(" ", "")
+            if (
+                normalized_name
+                and (
+                    f" {normalized_name} " in f" {normalized_text} "
+                    or compact_name in compact_text
+                )
+            ):
+                matched_names[normalized_name] = chunk.medicine_name
+
+        ordered_names = sorted(
+            matched_names.values(),
+            key=lambda name: len(_normalize_medicine_name(name)),
+            reverse=True,
+        )
+        result = []
+        selected_compact_names = []
+        for name in ordered_names:
+            compact_name = _normalize_medicine_name(name).replace(" ", "")
+            if any(
+                compact_name in selected
+                for selected in selected_compact_names
+            ):
+                continue
+            result.append(name)
+            selected_compact_names.append(compact_name)
+        return result
 
 
 def chunks_from_csv(path: Path) -> list[TextChunk]:

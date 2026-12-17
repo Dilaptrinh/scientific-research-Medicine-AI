@@ -100,8 +100,8 @@ class GraphRagService:
     def context(self, medicine_name: str | None) -> str:
         relations = self.related_to(medicine_name)
         if not relations:
-            return "Graph RAG: không có quan hệ thuốc hỗ trợ phù hợp."
-        lines = ["Graph RAG - các quan hệ hỗ trợ tìm thấy:"]
+            return "Trong dữ liệu hiện có, không tìm thấy thông tin thuốc hỗ trợ phù hợp."
+        lines = ["Thông tin về thuốc hỗ trợ đã ghi nhận:"]
         lines.extend(
             f"- {item.medicine} -> {item.supported_by}: {item.reason}"
             for item in relations
@@ -169,7 +169,7 @@ class GraphRagService:
     def context_for(self, medicine_names: list[str]) -> str:
         selected = {_normalize(name) for name in medicine_names if name}
         if not selected:
-            return "Graph RAG: chưa xác định được thuốc để tra quan hệ."
+            return "Chưa có tên thuốc được xác nhận để đối chiếu việc dùng cùng."
 
         support_lines = []
         for relation in self._relations:
@@ -178,7 +178,8 @@ class GraphRagService:
                 and _normalize(relation.supported_by) in selected
             ):
                 line = (
-                    f"- Hỗ trợ: {relation.medicine} -> {relation.supported_by}: "
+                    f"- Có thông tin cho thấy {relation.medicine} có thể hỗ trợ "
+                    f"{relation.supported_by}: "
                     f"{relation.reason}"
                 )
                 if line not in support_lines:
@@ -196,17 +197,19 @@ class GraphRagService:
             if pair.issubset(selected):
                 seen_conflicts.add(pair)
                 conflict_lines.append(
-                    f"- Xung đột đã ghi nhận: {relation.medicine} ↔ "
-                    f"{relation.conflicts_with}: {relation.reason}"
+                    f"- Có thông tin cho thấy {relation.medicine} và "
+                    f"{relation.conflicts_with} có thể ảnh hưởng lẫn nhau: "
+                    f"{relation.reason}"
                 )
 
         if not support_lines and not conflict_lines:
             return (
-                "Graph RAG: không có quan hệ hỗ trợ hoặc xung đột phù hợp trong "
-                "CSV hiện có; điều này không xác nhận rằng phối hợp thuốc an toàn."
+                "Trong dữ liệu hiện có, chưa tìm thấy thông tin cho biết các thuốc "
+                "này hỗ trợ hoặc ảnh hưởng lẫn nhau. Điều đó không có nghĩa là "
+                "phối hợp này chắc chắn an toàn."
             )
         return "\n".join(
-            ["Graph RAG - các quan hệ đã ghi nhận:", *support_lines, *conflict_lines]
+            ["Thông tin về các thuốc dùng cùng đã ghi nhận:", *support_lines, *conflict_lines]
         )
 
     def relations_between(self, medicines: list[str]) -> list[SupportRelation]:

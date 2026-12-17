@@ -48,6 +48,7 @@ def test_yolo_saves_annotated_image_and_crops_to_run_folder(
         names = {0: "medicine"}
 
         def __call__(self, *args, **kwargs):
+            assert kwargs["conf"] == 0.1
             return [FakeYoloResult(image)]
 
     monkeypatch.setitem(
