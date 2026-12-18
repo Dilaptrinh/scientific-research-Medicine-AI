@@ -42,14 +42,17 @@ DeepSeek API key. Không commit file `.env`.
 ### Nhập câu hỏi bằng giọng nói
 
 Chọn nút micro trong khung chat, nói câu hỏi rồi nhấn micro lần nữa để dừng.
-Nội dung nhận dạng sẽ được điền vào ô chat để bạn xem và sửa trước khi gửi.
+Gipformer nhận dạng lời nói; ViBERT-CAPU khôi phục chữ hoa và dấu câu.
+Nội dung sau xử lý sẽ được điền vào ô chat để bạn xem và sửa trước khi gửi.
 Nếu có nhiều micro, bấm biểu tượng tìm cạnh danh sách micro, cho phép trình
 duyệt truy cập micro, rồi chọn thiết bị muốn dùng.
-Lần đầu dùng, ứng dụng cần kết nối mạng để tải model Gipformer 1.5; các lần
-nhận dạng được chạy trên máy đang mở ứng dụng; bản ghi âm không gửi đến dịch vụ
-bên ngoài. [Gipformer 1.5](https://huggingface.co/g-group-ai-lab/gipformer1.5-68M-rnnt)
-được phát hành theo giấy phép [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/),
-chỉ cho phép sử dụng phi thương mại.
+Lần đầu dùng, ứng dụng cần kết nối mạng để tải các model về máy. Từ những lần
+sau, xử lý chạy trên máy đang mở ứng dụng; bản ghi âm không gửi đến dịch vụ bên
+ngoài. [Gipformer 1.5](https://huggingface.co/g-group-ai-lab/gipformer1.5-68M-rnnt)
+được phát hành theo giấy phép [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/);
+[ViBERT-CAPU](https://huggingface.co/dragonSwing/vibert-capu) theo
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). ViBERT-CAPU
+tải về khoảng 462 MB khi dùng micro lần đầu.
 
 ## 3. Chạy và kiểm tra skeleton
 

@@ -8,6 +8,21 @@ from app.api import routes
 from app.main import app
 
 
+def test_restore_capitalization_formats_gipformer_transcript(monkeypatch) -> None:
+    from app.services import speech_to_text
+
+    class FakeCapitalizer:
+        def __call__(self, text: str) -> list[str]:
+            assert text == "mexcold 650 có dùng khi sốt không"
+            return ["Mexcold 650 có dùng khi sốt không?"]
+
+    monkeypatch.setattr(speech_to_text, "_CAPITALIZER", FakeCapitalizer())
+
+    assert speech_to_text.restore_capitalization(
+        "MEXCOLD 650 CÓ DÙNG KHI SỐT KHÔNG"
+    ) == "Mexcold 650 có dùng khi sốt không?"
+
+
 def test_speech_to_text_returns_transcript(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.services.speech_to_text.transcribe_audio",

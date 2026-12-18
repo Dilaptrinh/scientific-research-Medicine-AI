@@ -1,9 +1,14 @@
 import io
 import os
+import sys
+from dataclasses import dataclass, is_dataclass
 from threading import Lock
+from pathlib import Path
 
 
 MODEL_REPO = "g-group-ai-lab/gipformer1.5-68M-rnnt"
+CAPITALIZATION_MODEL_REPO = "dragonSwing/vibert-capu"
+CAPITALIZATION_MODEL_REVISION = "261c60f2c30b02455dfce21a43c3ef14fc26992c"
 SAMPLE_RATE = 16000
 MAX_AUDIO_SECONDS = 60
 MIN_AUDIO_PEAK = 0.0005
@@ -11,6 +16,8 @@ MIN_AUDIO_RMS = 0.0001
 
 _RECOGNIZER = None
 _RECOGNIZER_LOCK = Lock()
+_CAPITALIZER = None
+_CAPITALIZER_LOCK = Lock()
 
 
 def _load_recognizer():
@@ -45,6 +52,66 @@ def _load_recognizer():
         feature_dim=80,
         decoding_method="modified_beam_search",
     )
+
+
+def _load_capitalizer():
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.constants import HF_HUB_CACHE
+    from huggingface_hub.errors import HfHubHTTPError
+
+    local_model_directory = (
+        Path(HF_HUB_CACHE)
+        / "local-models"
+        / "dragonSwing"
+        / "vibert-capu"
+        / CAPITALIZATION_MODEL_REVISION
+    )
+    try:
+        model_directory = snapshot_download(
+            repo_id=CAPITALIZATION_MODEL_REPO,
+            revision=CAPITALIZATION_MODEL_REVISION,
+            local_dir=local_model_directory,
+        )
+    except HfHubHTTPError as error:
+        raise RuntimeError(
+            "Không tải được model khôi phục chữ hoa và dấu câu từ Hugging Face."
+        ) from error
+
+    model_directory = os.path.abspath(model_directory)
+    sys.path.insert(0, model_directory)
+    try:
+        from gec_model import GecBERTModel
+        from modeling_seq2labels import Seq2LabelsOutput
+    finally:
+        sys.path.remove(model_directory)
+
+    if not is_dataclass(Seq2LabelsOutput):
+        dataclass(Seq2LabelsOutput)
+
+    return GecBERTModel(
+        vocab_path=os.path.join(model_directory, "vocabulary"),
+        model_paths=model_directory,
+        lowercase_tokens=True,
+        split_chunk=True,
+    )
+
+
+def restore_capitalization(text: str) -> str:
+    if not text.strip():
+        return text
+
+    global _CAPITALIZER
+    with _CAPITALIZER_LOCK:
+        if _CAPITALIZER is None:
+            _CAPITALIZER = _load_capitalizer()
+        predictions = _CAPITALIZER(text.casefold())
+
+    if not isinstance(predictions, list) or not predictions:
+        raise RuntimeError("Model không trả về văn bản đã chỉnh cách viết.")
+    restored = predictions[0].strip()
+    if not restored:
+        raise RuntimeError("Model trả về văn bản trống sau khi chỉnh cách viết.")
+    return restored
 
 
 def transcribe_audio(audio_bytes: bytes) -> str:
@@ -88,4 +155,6 @@ def transcribe_audio(audio_bytes: bytes) -> str:
         stream = _RECOGNIZER.create_stream()
         stream.accept_waveform(sample_rate, mono_samples)
         _RECOGNIZER.decode_streams([stream])
-        return stream.result.text.strip()
+        transcript = stream.result.text.strip()
+
+    return restore_capitalization(transcript)
